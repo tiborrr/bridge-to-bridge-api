@@ -1,6 +1,10 @@
 # syntax=docker/dockerfile:1.7
 FROM quay.io/keycloak/keycloak:26.8.2-3 AS base
 
+# SECURITY-WORKAROUND(keycloak-sqlite-libs-cve-2026-119373): the os-patch stage below and the two COPY --from=os-patch lines in the final stage upgrade only sqlite-libs to 3.34.1-12.el9_9, for CVE-2026-119373, CVE-2026-119379, CVE-2026-119586
+# remove-when: the official quay.io/keycloak/keycloak image on the 26.8.x line (or newer) ships sqlite-libs >= 3.34.1-12.el9_9
+# check: docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.70.0 image --scanners "" -q --list-all-pkgs -f json --pkg-types os quay.io/keycloak/keycloak:<tag> | jq -r '.Results[].Packages[]? | select(.Name=="sqlite-libs") | .Version + "-" + .Release'
+# added: 2026-12-01 https://github.com/tiborrr/bridge-to-bridge-api/pull/14
 # Keycloak 26.8.2-3 (UBI 9 micro, no package manager) ships sqlite-libs
 # 3.34.1-11.el9_8 (CVE-2026-119373, CVE-2026-119379, CVE-2026-119586). No
 # Keycloak release ships 3.34.1-12.el9_9 yet, so upgrade just that package in
@@ -25,6 +29,10 @@ ENV KC_DB=postgres
 
 WORKDIR /opt/keycloak
 
+# SECURITY-WORKAROUND(keycloak-guava-cve-2026-102554): replaces Keycloak's bundled Guava 33.6.0-jre jar with 33.7.2-jre (ADD below), for CVE-2026-102554
+# remove-when: the official quay.io/keycloak/keycloak image on the pinned line (26.8.x or newer) ships a Guava jar in /opt/keycloak/lib/lib/main whose version is >= 33.7.2-jre
+# check: docker run --rm --pull=always --entrypoint /bin/sh quay.io/keycloak/keycloak:<tag> -c 'ls /opt/keycloak/lib/lib/main | grep -i guava'
+# added: 2026-11-26 https://github.com/tiborrr/bridge-to-bridge-api/pull/11
 # Keycloak 26.8.2-3 bundles Guava 33.6.0-jre (CVE-2026-102554, DoS during
 # deserialization). No Keycloak release ships the fix yet, so swap in Guava
 # 33.7.2-jre (same dependencies). The jar keeps its original file name because
