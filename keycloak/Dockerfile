@@ -1,5 +1,20 @@
 # syntax=docker/dockerfile:1.7
-FROM quay.io/keycloak/keycloak:26.8.2-3 AS builder
+FROM quay.io/keycloak/keycloak:26.8.2-3 AS base
+
+# Keycloak 26.8.2-3 (UBI 9 micro, no package manager) ships sqlite-libs
+# 3.34.1-11.el9_8 (CVE-2026-119373, CVE-2026-119379, CVE-2026-119586). No
+# Keycloak release ships 3.34.1-12.el9_9 yet, so upgrade just that package in
+# a copy of the image's root filesystem with dnf from a full UBI 9 image, and
+# copy the library and the updated rpm database into the final stage. Drop this
+# stage when the base image ships sqlite-libs >= 3.34.1-12.el9_9.
+FROM registry.access.redhat.com/ubi9/ubi:9.9 AS os-patch
+COPY --from=base / /mnt/rootfs
+RUN dnf upgrade --installroot /mnt/rootfs --releasever 9 \
+        --setopt install_weak_deps=false --nodocs -y sqlite-libs \
+    && test "$(rpm --root /mnt/rootfs -q --qf '%{VERSION}-%{RELEASE}' sqlite-libs)" = 3.34.1-12.el9_9 \
+    && dnf clean all --installroot /mnt/rootfs
+
+FROM base AS builder
 
 # Enable health and metrics support
 ENV KC_HEALTH_ENABLED=true
@@ -24,7 +39,9 @@ ADD --checksum=sha256:b530942257fb935f8b2cfaa5f8eb5bd59c555fd8e8d01b8ce98912e077
 # for demonstration purposes only, please make sure to use proper certificates in production instead
 RUN /opt/keycloak/bin/kc.sh build
 
-FROM quay.io/keycloak/keycloak:26.8.2-3
+FROM base
+COPY --from=os-patch /mnt/rootfs/usr/lib64/libsqlite3.so.0.8.6 /usr/lib64/libsqlite3.so.0.8.6
+COPY --from=os-patch /mnt/rootfs/var/lib/rpm/ /var/lib/rpm/
 COPY --from=builder /opt/keycloak/ /opt/keycloak/
 
 # Copy custom themes into the container
