@@ -32,7 +32,12 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 FROM debian:trixie-slim
 
 # Pick up Debian security fixes released after the base image was built.
-RUN apt-get update && apt-get -y upgrade && rm -rf /var/lib/apt/lists/*
+# SECURITY-WORKAROUND(debian-libssl3-cve-2026-124709): the `dpkg --compare-versions` floor below fails the build unless libssl3t64 >= 3.5.10-1~deb13u1 and, by changing this RUN line, stops CI reusing a cached upgrade layer with 3.5.9 (the upgrade itself is permanent and stays), for CVE-2026-124709
+# remove-when: debian:trixie-slim ships libssl3t64 >= 3.5.10-1~deb13u1
+# check: docker run --rm --pull always debian:trixie-slim dpkg-query -W -f='${Version}\n' libssl3t64
+# added: 2026-12-04 osv.vulnerabilities fingerprint ccc1cf5357bd87bd
+RUN apt-get update && apt-get -y upgrade && rm -rf /var/lib/apt/lists/* \
+ && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libssl3t64)" ge 3.5.10-1~deb13u1
 
 # Setup a non-root user
 RUN groupadd --system --gid 999 nonroot \
