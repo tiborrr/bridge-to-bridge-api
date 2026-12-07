@@ -11,7 +11,8 @@ router = APIRouter()
 
 @router.get("/me/preferences", response_model=UserProfile)
 def get_user_preferences(
-    db: Session = Depends(get_db), current_user: dict = Depends(get_current_user)
+    db: Session = Depends(get_db),
+    current_user: dict[str, object] = Depends(get_current_user),
 ):
     keycloak_id = current_user.get("sub")
     user = db.query(User).filter(User.keycloak_id == keycloak_id).first()
@@ -33,7 +34,7 @@ def get_user_preferences(
 def update_user_preferences(
     preferences: UserProfileUpdate,
     db: Session = Depends(get_db),
-    current_user: dict = Depends(get_current_user),
+    current_user: dict[str, object] = Depends(get_current_user),
 ):
     keycloak_id = current_user.get("sub")
     user = db.query(User).filter(User.keycloak_id == keycloak_id).first()

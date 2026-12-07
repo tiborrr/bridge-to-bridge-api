@@ -22,7 +22,7 @@ def format_time(seconds: float) -> str:
 @router.get("/", response_model=list[LeaderboardEntry])
 async def get_leaderboard(
     trajectory_id: str | None = Query(None),
-    user: dict = Depends(get_current_user),
+    user: dict[str, object] = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     # Fetch the best times per team

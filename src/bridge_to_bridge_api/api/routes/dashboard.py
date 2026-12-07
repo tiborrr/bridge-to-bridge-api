@@ -7,7 +7,7 @@ router = APIRouter()
 
 
 @router.get("/live", response_model=LiveTelemetry)
-async def get_live_dashboard(user: dict = Depends(get_current_user)):
+async def get_live_dashboard(user: dict[str, object] = Depends(get_current_user)):
     # Return dummy data matching the Stitch design
     return LiveTelemetry(
         speed_kmh=14.2,
