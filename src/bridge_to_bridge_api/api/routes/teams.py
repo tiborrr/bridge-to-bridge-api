@@ -17,7 +17,8 @@ router = APIRouter()
 
 @router.get("/", response_model=list[TeamSchema])
 def get_my_teams(
-    db: Session = Depends(get_db), current_user: dict = Depends(get_current_user)
+    db: Session = Depends(get_db),
+    current_user: dict[str, object] = Depends(get_current_user),
 ):
     keycloak_id = current_user.get("sub")
     user = db.query(User).filter(User.keycloak_id == keycloak_id).first()
@@ -34,7 +35,7 @@ def get_my_teams(
 def create_team(
     team_data: TeamCreate,
     db: Session = Depends(get_db),
-    current_user: dict = Depends(get_current_user),
+    current_user: dict[str, object] = Depends(get_current_user),
 ):
     keycloak_id = current_user.get("sub")
     user = db.query(User).filter(User.keycloak_id == keycloak_id).first()
@@ -60,7 +61,7 @@ def invite_user(
     team_id: uuid.UUID,
     invite: InviteRequest,
     db: Session = Depends(get_db),
-    current_user: dict = Depends(get_current_user),
+    current_user: dict[str, object] = Depends(get_current_user),
     keycloak_admin: KeycloakAdmin = Depends(get_keycloak_admin),
 ):
     # Verify the current user is a leader
@@ -90,7 +91,7 @@ def invite_user(
         )
 
         if new_user_id:
-            keycloak_admin.send_update_account_email(
+            keycloak_admin.send_update_account(
                 user_id=new_user_id, payload=["UPDATE_PASSWORD"]
             )
             return {"status": "success", "message": f"Invite sent to {invite.email}"}

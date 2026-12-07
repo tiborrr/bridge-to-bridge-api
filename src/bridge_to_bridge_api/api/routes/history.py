@@ -22,7 +22,7 @@ def format_time(seconds: float) -> str:
 
 @router.get("/", response_model=list[HistorySession])
 async def get_history(
-    user: dict = Depends(get_current_user), db: Session = Depends(get_db)
+    user: dict[str, object] = Depends(get_current_user), db: Session = Depends(get_db)
 ):
     keycloak_id = user["sub"]
     db_user = db.scalar(select(User).where(User.keycloak_id == keycloak_id))
@@ -53,7 +53,7 @@ async def get_history(
 @router.post("/", response_model=HistorySession)
 async def create_history(
     data: RaceSessionCreate,
-    user: dict = Depends(get_current_user),
+    user: dict[str, object] = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     keycloak_id = user["sub"]

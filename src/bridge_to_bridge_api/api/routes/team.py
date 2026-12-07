@@ -13,7 +13,7 @@ class ConnectionManager:
         # Maps team_id to a list of connected WebSockets
         self.active_connections: dict[str, list[WebSocket]] = {}
         # Stores the stroke seat's SPM to broadcast to others
-        self.team_state: dict[str, dict] = {}
+        self.team_state: dict[str, dict[str, object]] = {}
 
     async def connect(self, websocket: WebSocket, team_id: str):
         await websocket.accept()
@@ -30,7 +30,7 @@ class ConnectionManager:
                 del self.active_connections[team_id]
                 del self.team_state[team_id]
 
-    async def broadcast_to_team(self, message: dict, team_id: str):
+    async def broadcast_to_team(self, message: dict[str, object], team_id: str):
         if team_id in self.active_connections:
             for connection in self.active_connections[team_id]:
                 try:
