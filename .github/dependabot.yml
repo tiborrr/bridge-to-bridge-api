@@ -31,11 +31,6 @@ updates:
       # without its registry (keycloak/keycloak), so match both spellings.
       - dependency-name: "*keycloak/keycloak"
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
-      # The os-patch stage (SECURITY-WORKAROUND keycloak-sqlite-libs-cve-2026-119373)
-      # expects el9_9 packages, so keep UBI on 9.9. Temporary: drop this rule
-      # together with that workaround.
-      - dependency-name: "*ubi9/ubi"
-        update-types: ["version-update:semver-major", "version-update:semver-minor"]
 
   - package-ecosystem: docker-compose
     directory: /
