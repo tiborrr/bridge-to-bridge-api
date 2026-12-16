@@ -40,9 +40,15 @@ FROM debian:trixie-slim
 # remove-when: debian:trixie-slim ships libc-bin >= 2.41-12+deb13u6
 # check: docker run --rm --pull always debian:trixie-slim dpkg-query -W -f='${Version}\n' libc-bin
 # added: 2026-12-08 osv.vulnerabilities fingerprint f7677a9e09cd83f3
+# SECURITY-WORKAROUND(debian-shadow-cve-2026-150246): the third `dpkg --compare-versions` floor below fails the build unless passwd and login.defs >= 1:4.17.5-0+deb13u1 and, by changing this RUN line, stops CI reusing a cached upgrade layer with shadow 1:4.17.4-2+deb13u1, for CVE-2026-150246
+# remove-when: debian:trixie-slim ships passwd >= 1:4.17.5-0+deb13u1
+# check: docker run --rm --pull always debian:trixie-slim dpkg-query -W -f='${Version}\n' passwd
+# added: 2026-12-16 trivy.vulnerabilities fingerprint b7a1ad2a747a4cca
 RUN apt-get update && apt-get -y upgrade && rm -rf /var/lib/apt/lists/* \
  && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libssl3t64)" ge 3.5.10-1~deb13u1 \
- && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libc-bin)" ge 2.41-12+deb13u6
+ && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libc-bin)" ge 2.41-12+deb13u6 \
+ && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' passwd)" ge 1:4.17.5-0+deb13u1 \
+ && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' login.defs)" ge 1:4.17.5-0+deb13u1
 
 # Setup a non-root user
 RUN groupadd --system --gid 999 nonroot \
