@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.7
-FROM quay.io/keycloak/keycloak:26.8.2-5 AS base
+FROM quay.io/keycloak/keycloak:26.8.3-0 AS base
 
 FROM base AS builder
 
