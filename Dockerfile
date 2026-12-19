@@ -32,23 +32,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 FROM debian:trixie-slim
 
 # Pick up Debian security fixes released after the base image was built.
-# SECURITY-WORKAROUND(debian-libssl3-cve-2026-124709): the `dpkg --compare-versions` floor below fails the build unless libssl3t64 >= 3.5.10-1~deb13u1 and, by changing this RUN line, stops CI reusing a cached upgrade layer with 3.5.9 (the upgrade itself is permanent and stays), for CVE-2026-124709
-# remove-when: debian:trixie-slim ships libssl3t64 >= 3.5.10-1~deb13u1
-# check: docker run --rm --pull always debian:trixie-slim dpkg-query -W -f='${Version}\n' libssl3t64
-# added: 2026-12-04 osv.vulnerabilities fingerprint ccc1cf5357bd87bd
-# SECURITY-WORKAROUND(debian-libc-bin-cve-2026-84243): the second `dpkg --compare-versions` floor below fails the build unless libc-bin >= 2.41-12+deb13u6 and, by changing this RUN line, stops CI reusing a cached upgrade layer with glibc 2.41-12+deb13u5, for CVE-2026-84243
-# remove-when: debian:trixie-slim ships libc-bin >= 2.41-12+deb13u6
-# check: docker run --rm --pull always debian:trixie-slim dpkg-query -W -f='${Version}\n' libc-bin
-# added: 2026-12-08 osv.vulnerabilities fingerprint f7677a9e09cd83f3
-# SECURITY-WORKAROUND(debian-shadow-cve-2026-150246): the third `dpkg --compare-versions` floor below fails the build unless passwd and login.defs >= 1:4.17.5-0+deb13u1 and, by changing this RUN line, stops CI reusing a cached upgrade layer with shadow 1:4.17.4-2+deb13u1, for CVE-2026-150246
-# remove-when: debian:trixie-slim ships passwd >= 1:4.17.5-0+deb13u1
-# check: docker run --rm --pull always debian:trixie-slim dpkg-query -W -f='${Version}\n' passwd
-# added: 2026-12-16 trivy.vulnerabilities fingerprint b7a1ad2a747a4cca
-RUN apt-get update && apt-get -y upgrade && rm -rf /var/lib/apt/lists/* \
- && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libssl3t64)" ge 3.5.10-1~deb13u1 \
- && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libc-bin)" ge 2.41-12+deb13u6 \
- && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' passwd)" ge 1:4.17.5-0+deb13u1 \
- && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' login.defs)" ge 1:4.17.5-0+deb13u1
+RUN apt-get update && apt-get -y upgrade && rm -rf /var/lib/apt/lists/*
 
 # Setup a non-root user
 RUN groupadd --system --gid 999 nonroot \
