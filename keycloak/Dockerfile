@@ -1,4 +1,4 @@
-FROM quay.io/keycloak/keycloak:26.8.4-1 AS base
+FROM quay.io/keycloak/keycloak:26.8.4-2 AS base
 
 FROM base AS builder
 
