@@ -252,6 +252,29 @@ async def create_history(
                 )
             )
         if existing_session is not None:
+            merged = False
+            if data.wind_conditions is not None and data.wind_conditions.strip():
+                existing_session.wind_conditions = data.wind_conditions
+                merged = True
+            if data.weather_conditions is not None and data.weather_conditions.strip():
+                existing_session.weather_conditions = data.weather_conditions
+                merged = True
+            if data.notes is not None and data.notes.strip():
+                existing_session.notes = data.notes
+                merged = True
+            if data.splits:
+                existing_session.splits_json = json.dumps(data.splits)
+                merged = True
+            if data.personal_sync_pct is not None:
+                existing_session.personal_sync_pct = data.personal_sync_pct
+                merged = True
+            if data.personal_avg_offset_ms is not None:
+                existing_session.personal_avg_offset_ms = data.personal_avg_offset_ms
+                merged = True
+            if merged:
+                db.commit()
+                db.refresh(existing_session)
+
             existing_trajectory = (
                 db.get(Trajectory, existing_session.trajectory_id) or trajectory
             )

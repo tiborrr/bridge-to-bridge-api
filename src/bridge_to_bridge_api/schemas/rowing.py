@@ -67,7 +67,7 @@ class RaceSessionCreate(BaseModel):
     trajectory_id: str
     start_time: datetime
     end_time: datetime
-    total_time_seconds: float
+    total_time_seconds: float = Field(..., gt=0, le=86400)
     average_speed_kmh: float | None = None
     average_stroke_rate: float | None = None
     sync_score: int | None = None

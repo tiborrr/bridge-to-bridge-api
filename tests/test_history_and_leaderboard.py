@@ -526,3 +526,105 @@ def test_history_idempotency_validity_splits_and_nullable_averages(
     assert lb_items[0]["total_time_seconds"] == 295.0
     assert lb_items[0]["average_speed_kmh"] is None
     assert lb_items[0]["average_stroke_rate"] is None
+
+
+def test_history_total_time_validation_and_idempotent_metadata_merge(
+    client: TestClient, db_session: Session
+):
+    leader = User(
+        keycloak_id="merge-leader", email="merge.leader@example.com", name="Lead"
+    )
+    team = Team(name="Merge Crew", boat_type="C4+")
+    traj = _make_trajectory(db_session, "Merge Segment")
+    db_session.add_all([leader, team])
+    db_session.flush()
+    db_session.add(TeamMember(team_id=team.id, user_id=leader.id, role="leader"))
+    db_session.commit()
+
+    now = datetime.now(UTC)
+    app.dependency_overrides[get_current_user] = lambda: {"sub": leader.keycloak_id}
+
+    # Invalid total_time_seconds (<= 0 or > 86400) -> 422
+    for bad_time in (-5.0, 0.0, 86401.0):
+        res_bad = client.post(
+            "/api/v1/history/",
+            json={
+                "team_id": str(team.id),
+                "trajectory_id": str(traj.id),
+                "start_time": (now - timedelta(minutes=5)).isoformat(),
+                "end_time": now.isoformat(),
+                "total_time_seconds": bad_time,
+            },
+        )
+        assert res_bad.status_code == 422
+
+    # Initial save succeeds on server without wind/weather/notes/splits/personal sync
+    base_payload = {
+        "team_id": str(team.id),
+        "trajectory_id": str(traj.id),
+        "start_time": (now - timedelta(minutes=5)).isoformat(),
+        "end_time": now.isoformat(),
+        "total_time_seconds": 302.5,
+        "client_session_id": "retry-merge-run-1",
+        "timing_source": "gate",
+    }
+    res_initial = client.post("/api/v1/history/", json=base_payload)
+    assert res_initial.status_code == 200
+    initial_body = res_initial.json()
+    assert initial_body["wind_conditions"] is None
+    assert initial_body["weather_conditions"] is None
+    assert initial_body["notes"] is None
+    assert initial_body["splits"] == []
+    assert initial_body["personal_sync_pct"] is None
+    assert initial_body["personal_avg_offset_ms"] is None
+
+    # Retry after lost HTTP response carries wind, weather, notes, splits, personal sync
+    splits_data = [{"distance_m": 500, "elapsed_seconds": 101.0}]
+    res_merge = client.post(
+        "/api/v1/history/",
+        json={
+            **base_payload,
+            "wind_conditions": "NW 4 Bft",
+            "weather_conditions": "Half bewolkt",
+            "notes": "Strong push through second bridge",
+            "splits": splits_data,
+            "personal_sync_pct": 88.4,
+            "personal_avg_offset_ms": 11.2,
+        },
+    )
+    assert res_merge.status_code == 200
+    merged_body = res_merge.json()
+    assert merged_body["id"] == initial_body["id"]
+    assert merged_body["wind_conditions"] == "NW 4 Bft"
+    assert merged_body["weather_conditions"] == "Half bewolkt"
+    assert merged_body["notes"] == "Strong push through second bridge"
+    assert merged_body["splits"] == splits_data
+    assert merged_body["personal_sync_pct"] == 88.4
+    assert merged_body["personal_avg_offset_ms"] == 11.2
+
+    # A later retry with empty/None optional fields MUST NOT clobber merged metadata
+    res_empty_retry = client.post(
+        "/api/v1/history/",
+        json={
+            **base_payload,
+            "wind_conditions": "   ",
+            "weather_conditions": "",
+            "notes": None,
+            "splits": [],
+        },
+    )
+    assert res_empty_retry.status_code == 200
+    after_empty = res_empty_retry.json()
+    assert after_empty["id"] == initial_body["id"]
+    assert after_empty["wind_conditions"] == "NW 4 Bft"
+    assert after_empty["weather_conditions"] == "Half bewolkt"
+    assert after_empty["notes"] == "Strong push through second bridge"
+    assert after_empty["splits"] == splits_data
+    assert after_empty["personal_sync_pct"] == 88.4
+    assert after_empty["personal_avg_offset_ms"] == 11.2
+
+    # Verify DB still contains exactly 1 row for this trajectory
+    hist = client.get("/api/v1/history/", params={"trajectory_id": str(traj.id)})
+    assert hist.status_code == 200
+    assert len(hist.json()) == 1
+    assert hist.json()[0]["notes"] == "Strong push through second bridge"

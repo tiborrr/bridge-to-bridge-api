@@ -1,5 +1,6 @@
 import json
 import logging
+import math
 import statistics
 import time
 import uuid
@@ -33,6 +34,7 @@ logger = logging.getLogger(__name__)
 
 STALE_SEAT_SECONDS = 12.0
 STALE_BOAT_STATUS_SECONDS = 8.0
+MAX_CLOCK_UNCERTAINTY_MS = 60.0
 
 
 @dataclass
@@ -47,6 +49,7 @@ class SeatState:
     pick_in_roll: float | None
     adjusted_catch_ms: float | None
     last_seen: float
+    catch_updated_at: float | None = None
     clock_uncertainty_ms: float | None = None
     websocket: WebSocket | None = None
 
@@ -66,6 +69,58 @@ def _to_optional_str(value: object) -> str | None:
     if isinstance(value, str) and value:
         return value
     return None
+
+
+def _to_optional_bool(value: object) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    return None
+
+
+def _catch_ttl_seconds(spm: float) -> float:
+    return min(6.0, max(3.5, 2.2 * (60.0 / max(spm, 15.0))))
+
+
+def _effective_catch_ms(seat: SeatState, now_s: float) -> float | None:
+    if seat.adjusted_catch_ms is None:
+        return None
+    if seat.catch_updated_at is not None:
+        ttl_s = _catch_ttl_seconds(seat.spm)
+        if (now_s - seat.catch_updated_at) > ttl_s:
+            seat.adjusted_catch_ms = None
+            seat.catch_updated_at = None
+            return None
+    return seat.adjusted_catch_ms
+
+
+def _is_catch_qualified(seat: SeatState) -> bool:
+    if seat.adjusted_catch_ms is None:
+        return False
+    return (
+        seat.clock_uncertainty_ms is None
+        or seat.clock_uncertainty_ms <= MAX_CLOCK_UNCERTAINTY_MS
+    )
+
+
+def _circular_phase_mean_ms(timestamps_ms: list[float], stroke_spm: float) -> float:
+    if stroke_spm <= 0:
+        return float(statistics.median(timestamps_ms))
+    period_ms = 60000.0 / stroke_spm
+    base_ms = timestamps_ms[0]
+    two_pi = 2.0 * math.pi
+    sin_sum = 0.0
+    cos_sum = 0.0
+    for ts in timestamps_ms:
+        phase = ((ts - base_ms) % period_ms) / period_ms * two_pi
+        sin_sum += math.sin(phase)
+        cos_sum += math.cos(phase)
+    if abs(sin_sum) < 1e-9 and abs(cos_sum) < 1e-9:
+        wrapped = [(ts - base_ms) % period_ms for ts in timestamps_ms]
+        return base_ms + float(statistics.median(wrapped))
+    mean_angle = math.atan2(sin_sum, cos_sum)
+    if mean_angle < 0:
+        mean_angle += two_pi
+    return base_ms + (mean_angle / two_pi) * period_ms
 
 
 def _to_float(value: object) -> float | None:
@@ -271,8 +326,11 @@ class ConnectionManager:
                 if old_state is not None and old_state.websocket is websocket:
                     del room.seats[previous_seat]
 
+        prev_socket_state = room.seat_sockets.get(seat_number, {}).get(websocket)
+
         spm = _to_float(payload.get("spm")) or 0.0
         catch_server_ms = _to_float(payload.get("catch_server_ms"))
+        has_clock_uncertainty = "clock_uncertainty_ms" in payload
         clock_uncertainty_ms = _to_float(payload.get("clock_uncertainty_ms"))
         pick_in_time_ms = _to_float(payload.get("pick_in_time_ms"))
         if pick_in_time_ms is None:
@@ -283,16 +341,35 @@ class ConnectionManager:
         client_sent_ms = _to_float(payload.get("client_sent_ms"))
 
         adjusted_catch_ms: float | None
+        catch_updated_at: float | None
         if catch_server_ms is not None:
             adjusted_catch_ms = catch_server_ms
+            catch_updated_at = now_s
         elif client_sent_ms is not None and pick_in_time_ms is not None:
             adjusted_catch_ms = float(server_now_ms) - max(
                 0.0, client_sent_ms - pick_in_time_ms
             )
+            catch_updated_at = now_s
         elif pick_in_time_ms is not None:
             adjusted_catch_ms = pick_in_time_ms
+            catch_updated_at = now_s
+        elif (
+            prev_socket_state is not None
+            and prev_socket_state.adjusted_catch_ms is not None
+            and prev_socket_state.catch_updated_at is not None
+        ):
+            ttl_s = _catch_ttl_seconds(spm if spm > 0 else prev_socket_state.spm)
+            if (now_s - prev_socket_state.catch_updated_at) <= ttl_s:
+                adjusted_catch_ms = prev_socket_state.adjusted_catch_ms
+                catch_updated_at = prev_socket_state.catch_updated_at
+                if not has_clock_uncertainty:
+                    clock_uncertainty_ms = prev_socket_state.clock_uncertainty_ms
+            else:
+                adjusted_catch_ms = None
+                catch_updated_at = None
         else:
             adjusted_catch_ms = None
+            catch_updated_at = None
 
         seat_state = SeatState(
             seat=seat_number,
@@ -305,6 +382,7 @@ class ConnectionManager:
             pick_in_roll=pick_in_roll,
             adjusted_catch_ms=adjusted_catch_ms,
             last_seen=now_s,
+            catch_updated_at=catch_updated_at,
             clock_uncertainty_ms=clock_uncertainty_ms,
             websocket=websocket,
         )
@@ -336,12 +414,29 @@ class ConnectionManager:
         else:
             saved_session_id = None
 
+        if "run_id" in payload:
+            run_id = _to_optional_str(payload.get("run_id"))
+        elif room.boat_status is not None and race_state != "waiting":
+            run_id = _to_optional_str(room.boat_status.get("run_id"))
+        else:
+            run_id = None
+
+        if "started_by_gate" in payload:
+            started_by_gate = _to_optional_bool(payload.get("started_by_gate"))
+        elif room.boat_status is not None and race_state != "waiting":
+            started_by_gate = _to_optional_bool(room.boat_status.get("started_by_gate"))
+        else:
+            started_by_gate = None
+
         room.boat_status = {
             "speed_kmh": _to_float(payload.get("speed_kmh")),
             "race_state": race_state,
             "elapsed_seconds": _to_float(payload.get("elapsed_seconds")),
             "distance_to_target_m": _to_float(payload.get("distance_to_target_m")),
+            "run_id": run_id,
+            "started_by_gate": started_by_gate,
             "saved_session_id": saved_session_id,
+            "is_reset": False,
             "steer_connected": True,
             "updated_at_ms": round(now_s * 1000),
             "sequence": room.boat_status_sequence,
@@ -365,7 +460,10 @@ class ConnectionManager:
             "elapsed_seconds": 0.0,
             "speed_kmh": 0.0,
             "distance_to_target_m": _to_float(payload.get("distance_to_target_m")),
+            "run_id": None,
+            "started_by_gate": False,
             "saved_session_id": None,
+            "is_reset": True,
             "steer_connected": True,
             "updated_at_ms": round(now_s * 1000),
             "sequence": room.boat_status_sequence,
@@ -397,6 +495,8 @@ class ConnectionManager:
                 "race_state": "finished",
                 "elapsed_seconds": None,
                 "distance_to_target_m": None,
+                "run_id": None,
+                "started_by_gate": None,
             }
         )
         if "speed_kmh" in payload:
@@ -409,8 +509,13 @@ class ConnectionManager:
             base["distance_to_target_m"] = _to_float(
                 payload.get("distance_to_target_m")
             )
+        if "run_id" in payload:
+            base["run_id"] = _to_optional_str(payload.get("run_id"))
+        if "started_by_gate" in payload:
+            base["started_by_gate"] = _to_optional_bool(payload.get("started_by_gate"))
 
         base["saved_session_id"] = saved_session_id
+        base["is_reset"] = False
         base["steer_connected"] = True
         base["updated_at_ms"] = round(now_s * 1000)
         base["sequence"] = room.boat_status_sequence
@@ -422,8 +527,10 @@ class ConnectionManager:
             return {
                 "type": "team_update",
                 "stroke_spm": 0.0,
+                "rate_source": None,
                 "sync_score": None,
                 "reference_source": None,
+                "reference_clock_uncertainty_ms": None,
                 "seat_conflicts": [],
                 "active_rowers": 0,
                 "seat_precisions": [],
@@ -434,69 +541,98 @@ class ConnectionManager:
         self.prune_stale_seats(team_id, now_s=now_s)
         active_seats = sorted(room.seats.values(), key=lambda s: s.seat, reverse=True)
 
+        # Expire catches whose TTL has elapsed even if the seat itself is still active
+        for seat in active_seats:
+            _effective_catch_ms(seat, now_s)
+
         stroke_seats = [s for s in active_seats if s.role == "stroke"]
-        if stroke_seats:
-            stroke_seat = max(stroke_seats, key=lambda s: (s.last_seen, s.seat))
+        positive_stroke_seats = [s for s in stroke_seats if s.spm > 0]
+        rate_source: str | None
+        if positive_stroke_seats:
+            stroke_seat = max(
+                positive_stroke_seats, key=lambda s: (s.last_seen, s.seat)
+            )
             stroke_spm = stroke_seat.spm
+            rate_source = "stroke"
         elif active_seats:
             positive_spms = [s.spm for s in active_seats if s.spm > 0]
-            stroke_spm = (
-                round(sum(positive_spms) / len(positive_spms), 1)
-                if positive_spms
-                else 0.0
-            )
+            if positive_spms:
+                stroke_spm = round(sum(positive_spms) / len(positive_spms), 1)
+                rate_source = "average"
+            else:
+                stroke_spm = 0.0
+                rate_source = None
         else:
             stroke_spm = 0.0
+            rate_source = None
 
-        valid_catch_seats = [s for s in active_seats if s.adjusted_catch_ms is not None]
-        valid_stroke_seats = [s for s in valid_catch_seats if s.role == "stroke"]
+        qualified_seats = [s for s in active_seats if _is_catch_qualified(s)]
 
-        ref_catch_ms: float | None
-        reference_source: str | None
-        if valid_stroke_seats:
-            ref_stroke = max(valid_stroke_seats, key=lambda s: (s.last_seen, s.seat))
-            ref_catch_ms = ref_stroke.adjusted_catch_ms
-            reference_source = "stroke"
-        elif valid_catch_seats:
-            ref_catch_ms = float(
-                statistics.median(
-                    s.adjusted_catch_ms
-                    for s in valid_catch_seats
-                    if s.adjusted_catch_ms is not None
+        ref_catch_ms: float | None = None
+        reference_source: str | None = None
+        reference_clock_uncertainty_ms: float | None = None
+        ref_stroke_seat: SeatState | None = None
+
+        if len(qualified_seats) >= 2:
+            qualified_stroke_seats = [s for s in qualified_seats if s.role == "stroke"]
+            if qualified_stroke_seats:
+                ref_stroke_seat = max(
+                    qualified_stroke_seats, key=lambda s: (s.last_seen, s.seat)
                 )
-            )
-            reference_source = "median"
-        else:
-            ref_catch_ms = None
-            reference_source = None
+                ref_catch_ms = ref_stroke_seat.adjusted_catch_ms
+                reference_source = "stroke"
+                reference_clock_uncertainty_ms = ref_stroke_seat.clock_uncertainty_ms
+            else:
+                qualified_timestamps = [
+                    s.adjusted_catch_ms
+                    for s in qualified_seats
+                    if s.adjusted_catch_ms is not None
+                ]
+                ref_catch_ms = _circular_phase_mean_ms(qualified_timestamps, stroke_spm)
+                reference_source = "median"
+                uncertainties = [
+                    s.clock_uncertainty_ms
+                    for s in qualified_seats
+                    if s.clock_uncertainty_ms is not None
+                ]
+                reference_clock_uncertainty_ms = (
+                    round(float(statistics.median(uncertainties)), 1)
+                    if uncertainties
+                    else None
+                )
 
         seat_precisions: list[dict[str, object]] = []
-        abs_offsets: list[float] = []
+        sync_abs_offsets: list[float] = []
         for seat in active_seats:
             offset_ms: float | None
-            if seat.adjusted_catch_ms is None or ref_catch_ms is None:
+            if (
+                ref_catch_ms is None
+                or seat.adjusted_catch_ms is None
+                or not _is_catch_qualified(seat)
+            ):
                 offset_ms = None
             else:
                 offset_ms = _wrap_offset_ms(
                     seat.adjusted_catch_ms - ref_catch_ms, stroke_spm
                 )
-                abs_offsets.append(abs(offset_ms))
+                if not (reference_source == "stroke" and seat is ref_stroke_seat):
+                    sync_abs_offsets.append(abs(offset_ms))
 
-            entry: dict[str, object] = {
-                "seat": seat.seat,
-                "side": seat.side,
-                "role": seat.role,
-                "offset_ms": offset_ms,
-                "spm": seat.spm,
-            }
-            if seat.clock_uncertainty_ms is not None:
-                entry["clock_uncertainty_ms"] = seat.clock_uncertainty_ms
-            seat_precisions.append(entry)
+            seat_precisions.append(
+                {
+                    "seat": seat.seat,
+                    "side": seat.side,
+                    "role": seat.role,
+                    "offset_ms": offset_ms,
+                    "spm": seat.spm,
+                    "clock_uncertainty_ms": seat.clock_uncertainty_ms,
+                }
+            )
 
-        if len(abs_offsets) < 2:
+        if len(qualified_seats) < 2 or not sync_abs_offsets:
             sync_score: int | None = None
         else:
-            mean_abs_offset = sum(abs_offsets) / len(abs_offsets)
+            mean_abs_offset = sum(sync_abs_offsets) / len(sync_abs_offsets)
             sync_score = max(0, min(100, round(100.0 - (mean_abs_offset / 4.0))))
 
         seat_conflicts = sorted(
@@ -518,8 +654,10 @@ class ConnectionManager:
         return {
             "type": "team_update",
             "stroke_spm": stroke_spm,
+            "rate_source": rate_source,
             "sync_score": sync_score,
             "reference_source": reference_source,
+            "reference_clock_uncertainty_ms": reference_clock_uncertainty_ms,
             "seat_conflicts": seat_conflicts,
             "active_rowers": len(seat_precisions),
             "seat_precisions": seat_precisions,
