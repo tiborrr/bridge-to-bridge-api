@@ -30,6 +30,7 @@ def get_trajectories(db: Session = Depends(get_db)):
 def get_trajectory_benchmark(
     trajectory_id: uuid.UUID,
     team_id: uuid.UUID | None = None,
+    boat_type: str | None = None,
     db: Session = Depends(get_db),
 ):
     """Retrieve course record and optional team best benchmark for a trajectory."""
@@ -37,12 +38,21 @@ def get_trajectory_benchmark(
     if not db_trajectory:
         raise HTTPException(status_code=404, detail="Trajectory not found")
 
-    course_row = db.execute(
+    course_stmt = (
         select(RaceSession, Team)
         .join(Team, RaceSession.team_id == Team.id)
-        .where(RaceSession.trajectory_id == trajectory_id)
-        .order_by(RaceSession.total_time_seconds.asc(), RaceSession.end_time.desc())
-        .limit(1)
+        .where(
+            RaceSession.trajectory_id == trajectory_id,
+            RaceSession.is_valid_for_ranking.is_(True),
+        )
+    )
+    if boat_type:
+        course_stmt = course_stmt.where(Team.boat_type == boat_type)
+
+    course_row = db.execute(
+        course_stmt.order_by(
+            RaceSession.total_time_seconds.asc(), RaceSession.end_time.desc()
+        ).limit(1)
     ).first()
 
     team_row = None
@@ -53,6 +63,7 @@ def get_trajectory_benchmark(
             .where(
                 RaceSession.trajectory_id == trajectory_id,
                 RaceSession.team_id == team_id,
+                RaceSession.is_valid_for_ranking.is_(True),
             )
             .order_by(RaceSession.total_time_seconds.asc(), RaceSession.end_time.desc())
             .limit(1)

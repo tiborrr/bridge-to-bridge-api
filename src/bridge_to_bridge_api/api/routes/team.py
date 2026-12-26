@@ -32,6 +32,7 @@ router = APIRouter()
 logger = logging.getLogger(__name__)
 
 STALE_SEAT_SECONDS = 12.0
+STALE_BOAT_STATUS_SECONDS = 8.0
 
 
 @dataclass
@@ -44,16 +45,27 @@ class SeatState:
     pick_out_time_ms: float | None
     pick_in_pitch: float | None
     pick_in_roll: float | None
-    adjusted_catch_ms: float
+    adjusted_catch_ms: float | None
     last_seen: float
+    clock_uncertainty_ms: float | None = None
     websocket: WebSocket | None = None
 
 
 @dataclass
 class TeamRoomState:
     seats: dict[int, SeatState] = field(default_factory=dict)
+    seat_sockets: dict[int, dict[WebSocket, SeatState]] = field(default_factory=dict)
     socket_to_seat: dict[WebSocket, int] = field(default_factory=dict)
     boat_status: dict[str, object] | None = None
+    steer_websocket: WebSocket | None = None
+    boat_status_updated_at: float | None = None
+    boat_status_sequence: int = 0
+
+
+def _to_optional_str(value: object) -> str | None:
+    if isinstance(value, str) and value:
+        return value
+    return None
 
 
 def _to_float(value: object) -> float | None:
@@ -115,14 +127,38 @@ class ConnectionManager:
         self.active_connections[team_id].append(websocket)
         logger.info("Client connected to team %s", team_id)
 
-    def disconnect(self, websocket: WebSocket, team_id: str) -> None:
+    def disconnect(self, websocket: WebSocket, team_id: str) -> bool:
+        steer_disconnected = False
         room = self.team_state.get(team_id)
         if room is not None:
             seat_num = room.socket_to_seat.pop(websocket, None)
             if seat_num is not None:
-                seat = room.seats.get(seat_num)
-                if seat is not None and seat.websocket is websocket:
-                    del room.seats[seat_num]
+                sockets_on_seat = room.seat_sockets.get(seat_num)
+                if sockets_on_seat is not None:
+                    sockets_on_seat.pop(websocket, None)
+                    if sockets_on_seat:
+                        room.seats[seat_num] = max(
+                            sockets_on_seat.values(), key=lambda s: s.last_seen
+                        )
+                    else:
+                        del room.seat_sockets[seat_num]
+                        room.seats.pop(seat_num, None)
+                else:
+                    seat = room.seats.get(seat_num)
+                    if seat is not None and seat.websocket is websocket:
+                        del room.seats[seat_num]
+
+            if room.steer_websocket is websocket:
+                room.steer_websocket = None
+                steer_disconnected = True
+                if room.boat_status is not None:
+                    room.boat_status_sequence += 1
+                    room.boat_status = {
+                        **room.boat_status,
+                        "steer_connected": False,
+                        "updated_at_ms": self.now_ms(),
+                        "sequence": room.boat_status_sequence,
+                    }
 
         if team_id in self.active_connections:
             if websocket in self.active_connections[team_id]:
@@ -130,12 +166,38 @@ class ConnectionManager:
             if not self.active_connections[team_id]:
                 del self.active_connections[team_id]
                 self.team_state.pop(team_id, None)
+                return False
+
+        return steer_disconnected
 
     def prune_stale_seats(self, team_id: str, now_s: float | None = None) -> None:
         room = self.team_state.get(team_id)
         if room is None:
             return
         current_s = self.now_s() if now_s is None else now_s
+
+        empty_seat_nums: list[int] = []
+        for seat_num, sockets_on_seat in room.seat_sockets.items():
+            stale_sockets = [
+                ws
+                for ws, state in sockets_on_seat.items()
+                if (current_s - state.last_seen) > STALE_SEAT_SECONDS
+            ]
+            for ws in stale_sockets:
+                del sockets_on_seat[ws]
+                if room.socket_to_seat.get(ws) == seat_num:
+                    del room.socket_to_seat[ws]
+            if sockets_on_seat:
+                room.seats[seat_num] = max(
+                    sockets_on_seat.values(), key=lambda s: s.last_seen
+                )
+            else:
+                empty_seat_nums.append(seat_num)
+
+        for seat_num in empty_seat_nums:
+            del room.seat_sockets[seat_num]
+            room.seats.pop(seat_num, None)
+
         stale_keys = [
             seat_num
             for seat_num, seat in room.seats.items()
@@ -194,11 +256,24 @@ class ConnectionManager:
         # If this websocket moved from another seat, release the old seat.
         previous_seat = room.socket_to_seat.get(websocket)
         if previous_seat is not None and previous_seat != seat_number:
-            old_state = room.seats.get(previous_seat)
-            if old_state is not None and old_state.websocket is websocket:
-                del room.seats[previous_seat]
+            prev_sockets = room.seat_sockets.get(previous_seat)
+            if prev_sockets is not None:
+                prev_sockets.pop(websocket, None)
+                if prev_sockets:
+                    room.seats[previous_seat] = max(
+                        prev_sockets.values(), key=lambda s: s.last_seen
+                    )
+                else:
+                    del room.seat_sockets[previous_seat]
+                    room.seats.pop(previous_seat, None)
+            else:
+                old_state = room.seats.get(previous_seat)
+                if old_state is not None and old_state.websocket is websocket:
+                    del room.seats[previous_seat]
 
         spm = _to_float(payload.get("spm")) or 0.0
+        catch_server_ms = _to_float(payload.get("catch_server_ms"))
+        clock_uncertainty_ms = _to_float(payload.get("clock_uncertainty_ms"))
         pick_in_time_ms = _to_float(payload.get("pick_in_time_ms"))
         if pick_in_time_ms is None:
             pick_in_time_ms = _to_float(payload.get("catch_time"))
@@ -207,16 +282,19 @@ class ConnectionManager:
         pick_in_roll = _to_float(payload.get("pick_in_roll"))
         client_sent_ms = _to_float(payload.get("client_sent_ms"))
 
-        if client_sent_ms is not None and pick_in_time_ms is not None:
+        adjusted_catch_ms: float | None
+        if catch_server_ms is not None:
+            adjusted_catch_ms = catch_server_ms
+        elif client_sent_ms is not None and pick_in_time_ms is not None:
             adjusted_catch_ms = float(server_now_ms) - max(
                 0.0, client_sent_ms - pick_in_time_ms
             )
         elif pick_in_time_ms is not None:
             adjusted_catch_ms = pick_in_time_ms
         else:
-            adjusted_catch_ms = float(server_now_ms)
+            adjusted_catch_ms = None
 
-        room.seats[seat_number] = SeatState(
+        seat_state = SeatState(
             seat=seat_number,
             side=side,
             role=role,
@@ -227,23 +305,116 @@ class ConnectionManager:
             pick_in_roll=pick_in_roll,
             adjusted_catch_ms=adjusted_catch_ms,
             last_seen=now_s,
+            clock_uncertainty_ms=clock_uncertainty_ms,
             websocket=websocket,
         )
+        room.seat_sockets.setdefault(seat_number, {})[websocket] = seat_state
+        room.seats[seat_number] = seat_state
         room.socket_to_seat[websocket] = seat_number
 
     def handle_boat_status(
         self,
         team_id: str,
         payload: dict[str, object],
+        websocket: WebSocket | None = None,
     ) -> None:
         room = self.team_state.setdefault(team_id, TeamRoomState())
-        self.prune_stale_seats(team_id)
+        now_s = self.now_s()
+        self.prune_stale_seats(team_id, now_s=now_s)
+        if websocket is not None:
+            room.steer_websocket = websocket
+        room.boat_status_updated_at = now_s
+        room.boat_status_sequence += 1
+
+        race_state = payload.get("race_state")
+        if "saved_session_id" in payload:
+            saved_session_id = _to_optional_str(payload.get("saved_session_id"))
+        elif room.boat_status is not None and race_state not in ("waiting", "racing"):
+            saved_session_id = _to_optional_str(
+                room.boat_status.get("saved_session_id")
+            )
+        else:
+            saved_session_id = None
+
         room.boat_status = {
             "speed_kmh": _to_float(payload.get("speed_kmh")),
-            "race_state": payload.get("race_state"),
+            "race_state": race_state,
             "elapsed_seconds": _to_float(payload.get("elapsed_seconds")),
             "distance_to_target_m": _to_float(payload.get("distance_to_target_m")),
+            "saved_session_id": saved_session_id,
+            "steer_connected": True,
+            "updated_at_ms": round(now_s * 1000),
+            "sequence": room.boat_status_sequence,
         }
+
+    def handle_race_reset(
+        self,
+        team_id: str,
+        payload: dict[str, object],
+        websocket: WebSocket | None = None,
+    ) -> None:
+        room = self.team_state.setdefault(team_id, TeamRoomState())
+        now_s = self.now_s()
+        self.prune_stale_seats(team_id, now_s=now_s)
+        if websocket is not None:
+            room.steer_websocket = websocket
+        room.boat_status_updated_at = now_s
+        room.boat_status_sequence += 1
+        room.boat_status = {
+            "race_state": "waiting",
+            "elapsed_seconds": 0.0,
+            "speed_kmh": 0.0,
+            "distance_to_target_m": _to_float(payload.get("distance_to_target_m")),
+            "saved_session_id": None,
+            "steer_connected": True,
+            "updated_at_ms": round(now_s * 1000),
+            "sequence": room.boat_status_sequence,
+        }
+
+    def handle_run_saved(
+        self,
+        team_id: str,
+        payload: dict[str, object],
+        websocket: WebSocket | None = None,
+    ) -> None:
+        room = self.team_state.setdefault(team_id, TeamRoomState())
+        now_s = self.now_s()
+        self.prune_stale_seats(team_id, now_s=now_s)
+        if websocket is not None:
+            room.steer_websocket = websocket
+        room.boat_status_updated_at = now_s
+        room.boat_status_sequence += 1
+
+        saved_session_id = _to_optional_str(
+            payload.get("saved_session_id")
+        ) or _to_optional_str(payload.get("session_id"))
+
+        base: dict[str, object] = (
+            dict(room.boat_status)
+            if room.boat_status is not None
+            else {
+                "speed_kmh": None,
+                "race_state": "finished",
+                "elapsed_seconds": None,
+                "distance_to_target_m": None,
+            }
+        )
+        if "speed_kmh" in payload:
+            base["speed_kmh"] = _to_float(payload.get("speed_kmh"))
+        if "race_state" in payload:
+            base["race_state"] = payload.get("race_state")
+        if "elapsed_seconds" in payload:
+            base["elapsed_seconds"] = _to_float(payload.get("elapsed_seconds"))
+        if "distance_to_target_m" in payload:
+            base["distance_to_target_m"] = _to_float(
+                payload.get("distance_to_target_m")
+            )
+
+        base["saved_session_id"] = saved_session_id
+        base["steer_connected"] = True
+        base["updated_at_ms"] = round(now_s * 1000)
+        base["sequence"] = room.boat_status_sequence
+        room.boat_status = base
 
     def build_team_update(self, team_id: str) -> dict[str, object]:
         room = self.team_state.get(team_id)
@@ -251,20 +422,22 @@ class ConnectionManager:
             return {
                 "type": "team_update",
                 "stroke_spm": 0.0,
-                "sync_score": 100,
+                "sync_score": None,
+                "reference_source": None,
+                "seat_conflicts": [],
                 "active_rowers": 0,
                 "seat_precisions": [],
                 "boat_status": None,
             }
 
-        self.prune_stale_seats(team_id)
+        now_s = self.now_s()
+        self.prune_stale_seats(team_id, now_s=now_s)
         active_seats = sorted(room.seats.values(), key=lambda s: s.seat, reverse=True)
 
         stroke_seats = [s for s in active_seats if s.role == "stroke"]
         if stroke_seats:
             stroke_seat = max(stroke_seats, key=lambda s: (s.last_seen, s.seat))
             stroke_spm = stroke_seat.spm
-            ref_catch_ms = stroke_seat.adjusted_catch_ms
         elif active_seats:
             positive_spms = [s.spm for s in active_seats if s.spm > 0]
             stroke_spm = (
@@ -272,43 +445,85 @@ class ConnectionManager:
                 if positive_spms
                 else 0.0
             )
-            ref_catch_ms = float(
-                statistics.median(s.adjusted_catch_ms for s in active_seats)
-            )
         else:
             stroke_spm = 0.0
-            ref_catch_ms = 0.0
+
+        valid_catch_seats = [s for s in active_seats if s.adjusted_catch_ms is not None]
+        valid_stroke_seats = [s for s in valid_catch_seats if s.role == "stroke"]
+
+        ref_catch_ms: float | None
+        reference_source: str | None
+        if valid_stroke_seats:
+            ref_stroke = max(valid_stroke_seats, key=lambda s: (s.last_seen, s.seat))
+            ref_catch_ms = ref_stroke.adjusted_catch_ms
+            reference_source = "stroke"
+        elif valid_catch_seats:
+            ref_catch_ms = float(
+                statistics.median(
+                    s.adjusted_catch_ms
+                    for s in valid_catch_seats
+                    if s.adjusted_catch_ms is not None
+                )
+            )
+            reference_source = "median"
+        else:
+            ref_catch_ms = None
+            reference_source = None
 
         seat_precisions: list[dict[str, object]] = []
         abs_offsets: list[float] = []
         for seat in active_seats:
-            offset_ms = _wrap_offset_ms(
-                seat.adjusted_catch_ms - ref_catch_ms, stroke_spm
-            )
-            abs_offsets.append(abs(offset_ms))
-            seat_precisions.append(
-                {
-                    "seat": seat.seat,
-                    "side": seat.side,
-                    "role": seat.role,
-                    "offset_ms": offset_ms,
-                    "spm": seat.spm,
-                }
-            )
+            offset_ms: float | None
+            if seat.adjusted_catch_ms is None or ref_catch_ms is None:
+                offset_ms = None
+            else:
+                offset_ms = _wrap_offset_ms(
+                    seat.adjusted_catch_ms - ref_catch_ms, stroke_spm
+                )
+                abs_offsets.append(abs(offset_ms))
 
-        if len(seat_precisions) <= 1:
-            sync_score = 100
+            entry: dict[str, object] = {
+                "seat": seat.seat,
+                "side": seat.side,
+                "role": seat.role,
+                "offset_ms": offset_ms,
+                "spm": seat.spm,
+            }
+            if seat.clock_uncertainty_ms is not None:
+                entry["clock_uncertainty_ms"] = seat.clock_uncertainty_ms
+            seat_precisions.append(entry)
+
+        if len(abs_offsets) < 2:
+            sync_score: int | None = None
         else:
             mean_abs_offset = sum(abs_offsets) / len(abs_offsets)
             sync_score = max(0, min(100, round(100.0 - (mean_abs_offset / 4.0))))
+
+        seat_conflicts = sorted(
+            seat_num
+            for seat_num, sockets in room.seat_sockets.items()
+            if len(sockets) > 1
+        )
+
+        boat_status: dict[str, object] | None = None
+        if room.boat_status is not None:
+            boat_status = dict(room.boat_status)
+            if (
+                room.boat_status_updated_at is not None
+                and (now_s - room.boat_status_updated_at) > STALE_BOAT_STATUS_SECONDS
+            ):
+                boat_status["steer_connected"] = False
+                room.boat_status["steer_connected"] = False
 
         return {
             "type": "team_update",
             "stroke_spm": stroke_spm,
             "sync_score": sync_score,
+            "reference_source": reference_source,
+            "seat_conflicts": seat_conflicts,
             "active_rowers": len(seat_precisions),
             "seat_precisions": seat_precisions,
-            "boat_status": room.boat_status,
+            "boat_status": boat_status,
         }
 
     async def broadcast_to_team(self, message: dict[str, object], team_id: str) -> None:
@@ -435,8 +650,20 @@ async def team_websocket(
                 )
                 continue
 
+            if msg_type == "race_reset":
+                manager.handle_race_reset(room_id, payload, websocket=websocket)
+                response = manager.build_team_update(room_id)
+                await manager.broadcast_to_team(response, room_id)
+                continue
+
+            if msg_type == "run_saved":
+                manager.handle_run_saved(room_id, payload, websocket=websocket)
+                response = manager.build_team_update(room_id)
+                await manager.broadcast_to_team(response, room_id)
+                continue
+
             if msg_type == "boat_status" or payload.get("role") == "steer":
-                manager.handle_boat_status(room_id, payload)
+                manager.handle_boat_status(room_id, payload, websocket=websocket)
                 response = manager.build_team_update(room_id)
                 await manager.broadcast_to_team(response, room_id)
                 continue
@@ -449,6 +676,7 @@ async def team_websocket(
                     "seat",
                     "pick_in_time_ms",
                     "catch_time",
+                    "catch_server_ms",
                     "role",
                 )
             ):
@@ -457,4 +685,7 @@ async def team_websocket(
                 await manager.broadcast_to_team(response, room_id)
 
     except WebSocketDisconnect:
-        manager.disconnect(websocket, room_id)
+        steer_disconnected = manager.disconnect(websocket, room_id)
+        if steer_disconnected:
+            response = manager.build_team_update(room_id)
+            await manager.broadcast_to_team(response, room_id)

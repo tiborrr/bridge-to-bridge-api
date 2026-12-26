@@ -1,3 +1,4 @@
+import json
 import uuid
 from typing import Literal
 
@@ -36,6 +37,31 @@ def _parse_uuid(value: str, field_name: str) -> uuid.UUID:
         ) from exc
 
 
+def _parse_splits(splits_json: str | None) -> list[dict[str, object]]:
+    if not splits_json:
+        return []
+    try:
+        parsed = json.loads(splits_json)
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return [item for item in parsed if isinstance(item, dict)]
+
+
+def _is_personal_best(db: Session, session: RaceSession) -> bool:
+    if not session.is_valid_for_ranking:
+        return False
+    best_time = db.scalar(
+        select(func.min(RaceSession.total_time_seconds)).where(
+            RaceSession.team_id == session.team_id,
+            RaceSession.trajectory_id == session.trajectory_id,
+            RaceSession.is_valid_for_ranking.is_(True),
+        )
+    )
+    return best_time is not None and session.total_time_seconds <= float(best_time)
+
+
 def _to_history_session(
     session: RaceSession,
     trajectory: Trajectory,
@@ -49,7 +75,11 @@ def _to_history_session(
         segment_name=trajectory.name,
         time_str=format_time(session.total_time_seconds),
         average_speed_kmh=session.average_speed_kmh,
-        average_stroke_rate=round(session.average_stroke_rate),
+        average_stroke_rate=(
+            round(session.average_stroke_rate)
+            if session.average_stroke_rate is not None
+            else None
+        ),
         trajectory_id=str(session.trajectory_id),
         team_id=str(session.team_id),
         team_name=team.name,
@@ -60,6 +90,12 @@ def _to_history_session(
         weather_conditions=session.weather_conditions,
         notes=session.notes,
         is_personal_best=is_personal_best,
+        client_session_id=session.client_session_id,
+        timing_source=session.timing_source,
+        is_valid_for_ranking=session.is_valid_for_ranking,
+        splits=_parse_splits(session.splits_json),
+        personal_sync_pct=session.personal_sync_pct,
+        personal_avg_offset_ms=session.personal_avg_offset_ms,
     )
 
 
@@ -128,6 +164,7 @@ async def get_history(
         .where(
             RaceSession.team_id.in_(result_team_ids),
             RaceSession.trajectory_id.in_(result_trajectory_ids),
+            RaceSession.is_valid_for_ranking.is_(True),
         )
         .group_by(RaceSession.team_id, RaceSession.trajectory_id)
     ).all()
@@ -135,21 +172,23 @@ async def get_history(
         (t_id, traj_id): float(best_time) for t_id, traj_id, best_time in pb_rows
     }
 
-    return [
-        _to_history_session(
-            session,
-            trajectory,
-            team,
-            is_personal_best=(
-                session.total_time_seconds
-                <= best_by_pair.get(
-                    (session.team_id, session.trajectory_id),
-                    session.total_time_seconds,
-                )
-            ),
+    history_items: list[HistorySession] = []
+    for session, trajectory, team in results:
+        best_time = best_by_pair.get((session.team_id, session.trajectory_id))
+        is_pb = (
+            session.is_valid_for_ranking
+            and best_time is not None
+            and session.total_time_seconds <= best_time
         )
-        for session, trajectory, team in results
-    ]
+        history_items.append(
+            _to_history_session(
+                session,
+                trajectory,
+                team,
+                is_personal_best=is_pb,
+            )
+        )
+    return history_items
 
 
 @router.post("/", response_model=HistorySession)
@@ -192,6 +231,43 @@ async def create_history(
             status_code=status.HTTP_404_NOT_FOUND, detail="Trajectory not found"
         )
 
+    normalized_client_session_id = (
+        data.client_session_id.strip() or None
+        if data.client_session_id is not None
+        else None
+    )
+
+    if normalized_client_session_id is not None:
+        existing_session = db.scalar(
+            select(RaceSession).where(
+                RaceSession.client_session_id == normalized_client_session_id,
+                RaceSession.team_id == team_uuid,
+            )
+        )
+        if existing_session is None:
+            existing_session = db.scalar(
+                select(RaceSession).where(
+                    RaceSession.client_session_id == normalized_client_session_id,
+                    RaceSession.user_id == db_user.id,
+                )
+            )
+        if existing_session is not None:
+            existing_trajectory = (
+                db.get(Trajectory, existing_session.trajectory_id) or trajectory
+            )
+            existing_team = db.get(Team, existing_session.team_id) or team
+            return _to_history_session(
+                existing_session,
+                existing_trajectory,
+                existing_team,
+                is_personal_best=_is_personal_best(db, existing_session),
+            )
+
+    is_valid_for_ranking = data.timing_source == "gate" and (
+        data.is_valid_for_ranking is not False
+    )
+    splits_json = json.dumps(data.splits) if data.splits is not None else None
+
     new_session = RaceSession(
         team_id=team_uuid,
         trajectory_id=trajectory_uuid,
@@ -205,25 +281,23 @@ async def create_history(
         wind_conditions=data.wind_conditions,
         weather_conditions=data.weather_conditions,
         notes=data.notes,
+        client_session_id=normalized_client_session_id,
+        timing_source=data.timing_source,
+        is_valid_for_ranking=is_valid_for_ranking,
+        splits_json=splits_json,
+        personal_sync_pct=data.personal_sync_pct,
+        personal_avg_offset_ms=data.personal_avg_offset_ms,
     )
 
     db.add(new_session)
     db.commit()
     db.refresh(new_session)
 
-    best_time = db.scalar(
-        select(func.min(RaceSession.total_time_seconds)).where(
-            RaceSession.team_id == team_uuid,
-            RaceSession.trajectory_id == trajectory_uuid,
-        )
-    )
-    is_pb = best_time is not None and new_session.total_time_seconds <= float(best_time)
-
     return _to_history_session(
         new_session,
         trajectory,
         team,
-        is_personal_best=is_pb,
+        is_personal_best=_is_personal_best(db, new_session),
     )
 
 
@@ -280,19 +354,11 @@ async def update_history(
             detail="Associated team or trajectory not found",
         )
 
-    best_time = db.scalar(
-        select(func.min(RaceSession.total_time_seconds)).where(
-            RaceSession.team_id == session.team_id,
-            RaceSession.trajectory_id == session.trajectory_id,
-        )
-    )
-    is_pb = best_time is not None and session.total_time_seconds <= float(best_time)
-
     return _to_history_session(
         session,
         trajectory,
         team,
-        is_personal_best=is_pb,
+        is_personal_best=_is_personal_best(db, session),
     )
 
 

@@ -206,7 +206,9 @@ def test_ws_accepts_member_via_query_token_for_ping_telemetry_and_boat_status(
         assert telemetry_update["type"] == "team_update"
         assert telemetry_update["stroke_spm"] == 31.0
         assert telemetry_update["active_rowers"] == 1
-        assert telemetry_update["sync_score"] == 100
+        assert telemetry_update["sync_score"] is None
+        assert telemetry_update["reference_source"] == "stroke"
+        assert telemetry_update["seat_conflicts"] == []
 
         ws.send_json(
             {
@@ -224,6 +226,10 @@ def test_ws_accepts_member_via_query_token_for_ping_telemetry_and_boat_status(
             "race_state": "racing",
             "elapsed_seconds": 90.0,
             "distance_to_target_m": 600.0,
+            "saved_session_id": None,
+            "steer_connected": True,
+            "updated_at_ms": 1_700_000_500_500,
+            "sequence": 1,
         }
 
 
@@ -323,7 +329,8 @@ def test_ws_ping_pong_replies_only_to_sender(client: TestClient, db_session: Ses
         msg_ws2 = ws2.receive_json()
         assert msg_ws2["type"] == "team_update"
         assert msg_ws2["active_rowers"] == 1
-        assert msg_ws2["sync_score"] == 100
+        assert msg_ws2["sync_score"] is None
+        assert msg_ws2["reference_source"] is None
 
 
 def test_ws_clock_skew_adjustment_and_sync_score(
@@ -356,7 +363,8 @@ def test_ws_clock_skew_adjustment_and_sync_score(
         )
         first_update = ws_stroke.receive_json()
         _ = ws_seven.receive_json()
-        assert first_update["sync_score"] == 100
+        assert first_update["sync_score"] is None
+        assert first_update["reference_source"] == "stroke"
         assert first_update["active_rowers"] == 1
 
         # Seat 7 phone clock is -3000ms behind server; catch happened 140ms before send
@@ -378,6 +386,8 @@ def test_ws_clock_skew_adjustment_and_sync_score(
         assert update["type"] == "team_update"
         assert update["stroke_spm"] == 30.0
         assert update["active_rowers"] == 2
+        assert update["reference_source"] == "stroke"
+        assert update["seat_conflicts"] == []
         assert update["boat_status"] is None
 
         precisions = {p["seat"]: p for p in update["seat_precisions"]}
@@ -496,6 +506,7 @@ def test_ws_median_reference_without_stroke(client: TestClient, db_session: Sess
         assert offsets == {3: 80.0, 2: 0.0, 1: -20.0}
         assert last["stroke_spm"] == 28.0
         assert last["active_rowers"] == 3
+        assert last["reference_source"] == "median"
 
 
 def test_ws_boat_status_stale_pruning_and_disconnect(
@@ -557,6 +568,10 @@ def test_ws_boat_status_stale_pruning_and_disconnect(
                 "race_state": "racing",
                 "elapsed_seconds": 125.5,
                 "distance_to_target_m": 850.0,
+                "saved_session_id": None,
+                "steer_connected": True,
+                "updated_at_ms": 10_000_000,
+                "sequence": 1,
             }
 
         # ws_bow disconnected: its seat should be removed immediately
@@ -590,4 +605,257 @@ def test_ws_boat_status_stale_pruning_and_disconnect(
         ws_stroke.receive_json()
         assert after_stale["active_rowers"] == 0
         assert after_stale["seat_precisions"] == []
+        assert after_stale["sync_score"] is None
+        assert after_stale["reference_source"] is None
         assert after_stale["boat_status"]["race_state"] == "finished"
+        assert after_stale["boat_status"]["steer_connected"] is True
+        assert after_stale["boat_status"]["sequence"] == 2
+
+
+def test_ws_catch_server_ms_missing_catch_and_reference_source(
+    client: TestClient, db_session: Session
+):
+    clock = FakeClock(4_000.0)  # server_now_ms = 4_000_000
+    manager = ConnectionManager(clock=clock)
+    team, member = _seed_ws_team_and_member(db_session, slug="ntp-sync")
+    app.dependency_overrides[get_connection_manager] = lambda: manager
+    app.dependency_overrides[get_current_user_ws] = lambda: {"sub": member.keycloak_id}
+
+    with (
+        client.websocket_connect(f"/ws/team/{team.id}") as ws_stroke,
+        client.websocket_connect(f"/ws/team/{team.id}") as ws_seven,
+        client.websocket_connect(f"/ws/team/{team.id}") as ws_six,
+    ):
+        # Stroke sends NTP catch_server_ms (must take precedence over pick_in_time_ms)
+        ws_stroke.send_json(
+            {
+                "type": "rower_telemetry",
+                "seat_number": 8,
+                "side": "port",
+                "role": "stroke",
+                "spm": 30.0,
+                "catch_server_ms": 3_999_800.0,
+                "clock_uncertainty_ms": 12.5,
+                "client_sent_ms": 9_999_999,
+                "pick_in_time_ms": 9_999_000,
+            }
+        )
+        u1 = ws_stroke.receive_json()
+        ws_seven.receive_json()
+        ws_six.receive_json()
+        assert u1["sync_score"] is None
+        assert u1["reference_source"] == "stroke"
+
+        # Seat 6 sends telemetry WITHOUT any catch timestamp -> never invent server_now
+        ws_six.send_json(
+            {
+                "type": "rower_telemetry",
+                "seat_number": 6,
+                "side": "port",
+                "role": "rower",
+                "spm": 30.0,
+            }
+        )
+        u2 = ws_six.receive_json()
+        ws_stroke.receive_json()
+        ws_seven.receive_json()
+        assert u2["active_rowers"] == 2
+        # Only 1 seat has a valid catch -> sync_score MUST remain None
+        assert u2["sync_score"] is None
+        prec_u2 = {p["seat"]: p for p in u2["seat_precisions"]}
+        assert prec_u2[8]["offset_ms"] == 0.0
+        assert prec_u2[8]["clock_uncertainty_ms"] == 12.5
+        assert prec_u2[6]["offset_ms"] is None
+
+        # Seat 7 sends NTP catch_server_ms 20ms after stroke -> now 2 valid catches!
+        ws_seven.send_json(
+            {
+                "type": "rower_telemetry",
+                "seat_number": 7,
+                "side": "starboard",
+                "role": "rower",
+                "spm": 30.0,
+                "catch_server_ms": 3_999_820.0,
+                "clock_uncertainty_ms": 8.0,
+            }
+        )
+        u3 = ws_seven.receive_json()
+        ws_stroke.receive_json()
+        ws_six.receive_json()
+        assert u3["active_rowers"] == 3
+        assert u3["reference_source"] == "stroke"
+        prec_u3 = {p["seat"]: p for p in u3["seat_precisions"]}
+        assert prec_u3[8]["offset_ms"] == 0.0
+        assert prec_u3[7]["offset_ms"] == 20.0
+        assert prec_u3[6]["offset_ms"] is None
+        # Only seats 8 (0) and 7 (20) count -> mean_abs = 10 -> 100 - 2.5 = 98
+        assert u3["sync_score"] == round(100.0 - (10.0 / 4.0))
+
+        # Stroke sends heartbeat without catch -> falls back to median over valid seats
+        ws_stroke.send_json(
+            {
+                "type": "rower_telemetry",
+                "seat_number": 8,
+                "side": "port",
+                "role": "stroke",
+                "spm": 30.0,
+            }
+        )
+        u4 = ws_stroke.receive_json()
+        ws_seven.receive_json()
+        ws_six.receive_json()
+        assert u4["reference_source"] == "median"
+        assert u4["sync_score"] is None
+        prec_u4 = {p["seat"]: p for p in u4["seat_precisions"]}
+        assert prec_u4[8]["offset_ms"] is None
+        assert prec_u4[7]["offset_ms"] == 0.0
+        assert prec_u4[6]["offset_ms"] is None
+
+
+def test_ws_seat_conflicts_detected_and_cleared(
+    client: TestClient, db_session: Session
+):
+    clock = FakeClock(7_000.0)
+    manager = ConnectionManager(clock=clock)
+    team, member = _seed_ws_team_and_member(db_session, slug="conflict-team")
+    app.dependency_overrides[get_connection_manager] = lambda: manager
+    app.dependency_overrides[get_current_user_ws] = lambda: {"sub": member.keycloak_id}
+
+    with client.websocket_connect(f"/ws/team/{team.id}") as ws_a:
+        with client.websocket_connect(f"/ws/team/{team.id}") as ws_b:
+            ws_a.send_json(
+                {
+                    "type": "rower_telemetry",
+                    "seat_number": 4,
+                    "side": "port",
+                    "role": "rower",
+                    "spm": 28.0,
+                    "catch_server_ms": 7_000_000.0,
+                }
+            )
+            u1 = ws_a.receive_json()
+            ws_b.receive_json()
+            assert u1["seat_conflicts"] == []
+
+            # Second socket claims the same seat 4 -> conflict flagged
+            ws_b.send_json(
+                {
+                    "type": "rower_telemetry",
+                    "seat_number": 4,
+                    "side": "port",
+                    "role": "rower",
+                    "spm": 28.0,
+                    "catch_server_ms": 7_000_010.0,
+                }
+            )
+            u2 = ws_a.receive_json()
+            ws_b.receive_json()
+            assert u2["seat_conflicts"] == [4]
+
+        # After ws_b disconnects, conflict clears and ws_a remains on seat 4
+        ws_a.send_json(
+            {
+                "type": "rower_telemetry",
+                "seat_number": 4,
+                "side": "port",
+                "role": "rower",
+                "spm": 28.0,
+                "catch_server_ms": 7_002_000.0,
+            }
+        )
+        u3 = ws_a.receive_json()
+        assert u3["seat_conflicts"] == []
+        assert [p["seat"] for p in u3["seat_precisions"]] == [4]
+
+
+def test_ws_steer_expiry_reset_run_saved_and_disconnect(
+    client: TestClient, db_session: Session
+):
+    clock = FakeClock(20_000.0)
+    manager = ConnectionManager(clock=clock)
+    team, member = _seed_ws_team_and_member(db_session, slug="steer-lifecycle")
+    app.dependency_overrides[get_connection_manager] = lambda: manager
+    app.dependency_overrides[get_current_user_ws] = lambda: {"sub": member.keycloak_id}
+
+    with client.websocket_connect(f"/ws/team/{team.id}") as ws_rower:
+        with client.websocket_connect(f"/ws/team/{team.id}") as ws_steer:
+            # Steer starts racing
+            ws_steer.send_json(
+                {
+                    "type": "boat_status",
+                    "speed_kmh": 14.0,
+                    "race_state": "racing",
+                    "elapsed_seconds": 42.0,
+                    "distance_to_target_m": 1200.0,
+                }
+            )
+            u1 = ws_rower.receive_json()
+            ws_steer.receive_json()
+            assert u1["boat_status"]["steer_connected"] is True
+            assert u1["boat_status"]["sequence"] == 1
+            assert u1["boat_status"]["updated_at_ms"] == 20_000_000
+            assert u1["boat_status"]["saved_session_id"] is None
+
+            # Advance clock > 8.0s without Steer update -> rower update sees expired
+            clock.advance(8.5)
+            ws_rower.send_json(
+                {
+                    "type": "rower_telemetry",
+                    "seat_number": 8,
+                    "side": "port",
+                    "role": "stroke",
+                    "spm": 30.0,
+                    "catch_server_ms": 20_008_400.0,
+                }
+            )
+            u_expired = ws_rower.receive_json()
+            ws_steer.receive_json()
+            assert u_expired["boat_status"]["steer_connected"] is False
+
+            # Steer triggers false-start race_reset -> resets state & increments seq
+            clock.advance(1.5)  # now = 20_010.0
+            ws_steer.send_json(
+                {
+                    "type": "race_reset",
+                    "distance_to_target_m": 2000.0,
+                }
+            )
+            u_reset = ws_rower.receive_json()
+            ws_steer.receive_json()
+            assert u_reset["boat_status"] == {
+                "race_state": "waiting",
+                "elapsed_seconds": 0.0,
+                "speed_kmh": 0.0,
+                "distance_to_target_m": 2000.0,
+                "saved_session_id": None,
+                "steer_connected": True,
+                "updated_at_ms": 20_010_000,
+                "sequence": 2,
+            }
+
+            # Steer finishes and emits run_saved -> saved_session_id recorded
+            clock.advance(5.0)  # now = 20_015.0
+            ws_steer.send_json(
+                {
+                    "type": "run_saved",
+                    "saved_session_id": "sess-9876",
+                    "race_state": "finished",
+                    "elapsed_seconds": 295.4,
+                    "speed_kmh": 13.9,
+                    "distance_to_target_m": 0.0,
+                }
+            )
+            u_saved = ws_rower.receive_json()
+            ws_steer.receive_json()
+            assert u_saved["boat_status"]["saved_session_id"] == "sess-9876"
+            assert u_saved["boat_status"]["steer_connected"] is True
+            assert u_saved["boat_status"]["sequence"] == 3
+            assert u_saved["boat_status"]["updated_at_ms"] == 20_015_000
+
+        # Steer disconnects -> rowers IMMEDIATELY receive steer_connected=False
+        # while preserving saved_session_id!
+        u_disc = ws_rower.receive_json()
+        assert u_disc["type"] == "team_update"
+        assert u_disc["boat_status"]["steer_connected"] is False
+        assert u_disc["boat_status"]["saved_session_id"] == "sess-9876"
+        assert u_disc["boat_status"]["sequence"] == 4

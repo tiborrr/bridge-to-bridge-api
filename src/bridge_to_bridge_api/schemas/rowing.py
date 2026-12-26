@@ -1,6 +1,9 @@
 from datetime import datetime
+from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+
+TimingSource = Literal["gate", "manual", "partial", "simulated"]
 
 
 class TeamInfo(BaseModel):
@@ -16,8 +19,8 @@ class LeaderboardEntry(BaseModel):
     weather_conditions: str
     time_str: str
     total_time_seconds: float
-    average_speed_kmh: float
-    average_stroke_rate: int
+    average_speed_kmh: float | None = None
+    average_stroke_rate: int | None = None
     date: datetime
     delta_seconds: float = 0.0
     is_my_team: bool = False
@@ -39,8 +42,8 @@ class HistorySession(BaseModel):
     date: datetime
     segment_name: str
     time_str: str
-    average_speed_kmh: float
-    average_stroke_rate: int
+    average_speed_kmh: float | None = None
+    average_stroke_rate: int | None = None
     trajectory_id: str
     team_id: str
     team_name: str
@@ -51,6 +54,12 @@ class HistorySession(BaseModel):
     weather_conditions: str | None = None
     notes: str | None = None
     is_personal_best: bool = False
+    client_session_id: str | None = None
+    timing_source: str = "gate"
+    is_valid_for_ranking: bool = True
+    splits: list[dict[str, object]] = Field(default_factory=list)
+    personal_sync_pct: float | None = None
+    personal_avg_offset_ms: float | None = None
 
 
 class RaceSessionCreate(BaseModel):
@@ -59,12 +68,18 @@ class RaceSessionCreate(BaseModel):
     start_time: datetime
     end_time: datetime
     total_time_seconds: float
-    average_speed_kmh: float
-    average_stroke_rate: float
+    average_speed_kmh: float | None = None
+    average_stroke_rate: float | None = None
     sync_score: int | None = None
     wind_conditions: str | None = None
     weather_conditions: str | None = None
     notes: str | None = None
+    client_session_id: str | None = Field(default=None, max_length=64)
+    timing_source: TimingSource = "gate"
+    is_valid_for_ranking: bool | None = None
+    splits: list[dict[str, object]] | None = None
+    personal_sync_pct: float | None = None
+    personal_avg_offset_ms: float | None = None
 
 
 class RaceSessionUpdate(BaseModel):
