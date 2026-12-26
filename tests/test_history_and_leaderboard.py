@@ -1,0 +1,323 @@
+import uuid
+from datetime import UTC, datetime, timedelta
+
+from fastapi.testclient import TestClient
+from sqlalchemy.orm import Session
+
+from bridge_to_bridge_api.auth.keycloak import get_current_user
+from bridge_to_bridge_api.main import app
+from bridge_to_bridge_api.models.race_session import RaceSession
+from bridge_to_bridge_api.models.team import Team, TeamMember
+from bridge_to_bridge_api.models.trajectory import Trajectory
+from bridge_to_bridge_api.models.user import User
+
+
+def _make_trajectory(db: Session, name: str) -> Trajectory:
+    traj = Trajectory(
+        name=name,
+        start_bridge_name="Start",
+        start_north_lat=52.25,
+        start_north_lng=6.14,
+        start_south_lat=52.24,
+        start_south_lng=6.15,
+        start_direction_bearing=155.0,
+        finish_bridge_name="Finish",
+        finish_north_lat=52.23,
+        finish_north_lng=6.16,
+        finish_south_lat=52.22,
+        finish_south_lng=6.17,
+        finish_direction_bearing=150.0,
+    )
+    db.add(traj)
+    db.commit()
+    db.refresh(traj)
+    return traj
+
+
+def test_history_create_visibility_scopes_pb_and_delete(
+    client: TestClient, db_session: Session
+):
+    leader = User(
+        keycloak_id="hist-leader", email="hist.leader@example.com", name="Lead"
+    )
+    teammate = User(keycloak_id="hist-mate", email="hist.mate@example.com", name="Mate")
+    outsider = User(
+        keycloak_id="hist-outsider", email="hist.out@example.com", name="Out"
+    )
+    team = Team(name="History Crew", boat_type="C4+")
+    other_team = Team(name="Rival Crew", boat_type="8+")
+    traj = _make_trajectory(db_session, "History Segment")
+
+    db_session.add_all([leader, teammate, outsider, team, other_team])
+    db_session.flush()
+    db_session.add_all(
+        [
+            TeamMember(team_id=team.id, user_id=leader.id, role="leader"),
+            TeamMember(team_id=team.id, user_id=teammate.id, role="member"),
+            TeamMember(team_id=other_team.id, user_id=outsider.id, role="leader"),
+        ]
+    )
+    db_session.commit()
+
+    now = datetime.now(UTC)
+
+    # Non-existent team -> 404
+    app.dependency_overrides[get_current_user] = lambda: {"sub": leader.keycloak_id}
+    res_404 = client.post(
+        "/api/v1/history/",
+        json={
+            "team_id": str(uuid.uuid4()),
+            "trajectory_id": str(traj.id),
+            "start_time": (now - timedelta(minutes=6)).isoformat(),
+            "end_time": now.isoformat(),
+            "total_time_seconds": 300.0,
+            "average_speed_kmh": 12.5,
+            "average_stroke_rate": 27.0,
+        },
+    )
+    assert res_404.status_code == 404
+
+    # Non-member posting for team -> 403
+    app.dependency_overrides[get_current_user] = lambda: {"sub": outsider.keycloak_id}
+    res_403 = client.post(
+        "/api/v1/history/",
+        json={
+            "team_id": str(team.id),
+            "trajectory_id": str(traj.id),
+            "start_time": (now - timedelta(minutes=6)).isoformat(),
+            "end_time": now.isoformat(),
+            "total_time_seconds": 300.0,
+            "average_speed_kmh": 12.5,
+            "average_stroke_rate": 27.0,
+        },
+    )
+    assert res_403.status_code == 403
+
+    # Outsider records a session on other_team (should not appear in leader's history)
+    res_other = client.post(
+        "/api/v1/history/",
+        json={
+            "team_id": str(other_team.id),
+            "trajectory_id": str(traj.id),
+            "start_time": (now - timedelta(minutes=10)).isoformat(),
+            "end_time": (now - timedelta(minutes=5)).isoformat(),
+            "total_time_seconds": 250.0,
+            "average_speed_kmh": 15.0,
+            "average_stroke_rate": 32.0,
+        },
+    )
+    assert res_other.status_code == 200
+
+    # Leader records slower session first -> PB at creation time
+    app.dependency_overrides[get_current_user] = lambda: {"sub": leader.keycloak_id}
+    res_s1 = client.post(
+        "/api/v1/history/",
+        json={
+            "team_id": str(team.id),
+            "trajectory_id": str(traj.id),
+            "start_time": (now - timedelta(minutes=12)).isoformat(),
+            "end_time": (now - timedelta(minutes=7)).isoformat(),
+            "total_time_seconds": 310.0,
+            "average_speed_kmh": 12.2,
+            "average_stroke_rate": 26.8,
+            "sync_score": 84,
+            "wind_conditions": "ZW 3 Bft",
+            "weather_conditions": "Zonnig",
+            "notes": "Warm-up piece",
+        },
+    )
+    assert res_s1.status_code == 200
+    s1 = res_s1.json()
+    assert s1["segment_name"] == "History Segment"
+    assert s1["trajectory_id"] == str(traj.id)
+    assert s1["team_id"] == str(team.id)
+    assert s1["team_name"] == "History Crew"
+    assert s1["boat_type"] == "C4+"
+    assert s1["total_time_seconds"] == 310.0
+    assert s1["sync_score"] == 84
+    assert s1["wind_conditions"] == "ZW 3 Bft"
+    assert s1["weather_conditions"] == "Zonnig"
+    assert s1["notes"] == "Warm-up piece"
+    assert s1["is_personal_best"] is True
+
+    # Teammate records a FASTER session on same team + trajectory -> becomes new PB
+    app.dependency_overrides[get_current_user] = lambda: {"sub": teammate.keycloak_id}
+    res_s2 = client.post(
+        "/api/v1/history/",
+        json={
+            "team_id": str(team.id),
+            "trajectory_id": str(traj.id),
+            "start_time": (now - timedelta(minutes=6)).isoformat(),
+            "end_time": (now - timedelta(minutes=1)).isoformat(),
+            "total_time_seconds": 285.5,
+            "average_speed_kmh": 13.8,
+            "average_stroke_rate": 29.4,
+            "sync_score": 93,
+            "wind_conditions": "W 2 Bft",
+            "weather_conditions": "Bewolkt",
+            "notes": "Race pace!",
+        },
+    )
+    assert res_s2.status_code == 200
+    s2 = res_s2.json()
+    assert s2["is_personal_best"] is True
+
+    # Leader queries GET /api/v1/history/ with scope=all -> sees both s1 and s2
+    app.dependency_overrides[get_current_user] = lambda: {"sub": leader.keycloak_id}
+    all_hist = client.get(
+        "/api/v1/history/",
+        params={"trajectory_id": str(traj.id), "scope": "all"},
+    )
+    assert all_hist.status_code == 200
+    all_items = all_hist.json()
+    assert [item["id"] for item in all_items] == [s2["id"], s1["id"]]
+    assert all_items[0]["is_personal_best"] is True
+    assert all_items[1]["is_personal_best"] is False
+
+    # scope=mine returns only s1 (and is_personal_best is still False vs team's s2!)
+    mine_hist = client.get(
+        "/api/v1/history/",
+        params={"team_id": str(team.id), "scope": "mine"},
+    )
+    assert mine_hist.status_code == 200
+    mine_items = mine_hist.json()
+    assert [item["id"] for item in mine_items] == [s1["id"]]
+    assert mine_items[0]["is_personal_best"] is False
+
+    # scope=team returns both s2 and s1
+    team_hist = client.get("/api/v1/history/", params={"scope": "team"})
+    assert team_hist.status_code == 200
+    assert {item["id"] for item in team_hist.json()} == {s1["id"], s2["id"]}
+
+    # Delete permissions:
+    # Teammate (regular member) cannot delete leader's s1 -> 403
+    app.dependency_overrides[get_current_user] = lambda: {"sub": teammate.keycloak_id}
+    assert client.delete(f"/api/v1/history/{s1['id']}").status_code == 403
+
+    # Leader CAN delete teammate's s2 -> 204
+    app.dependency_overrides[get_current_user] = lambda: {"sub": leader.keycloak_id}
+    assert client.delete(f"/api/v1/history/{s2['id']}").status_code == 204
+
+    # Leader (creator) deletes own s1 -> 204
+    assert client.delete(f"/api/v1/history/{s1['id']}").status_code == 204
+    assert (
+        client.get("/api/v1/history/", params={"trajectory_id": str(traj.id)}).json()
+        == []
+    )
+
+
+def test_leaderboard_winning_row_delta_my_team_and_boat_type_filter(
+    client: TestClient, db_session: Session
+):
+    me = User(keycloak_id="lb-me", email="lb.me@example.com", name="Me")
+    traj = _make_trajectory(db_session, "Leaderboard Course")
+
+    team_fast = Team(name="Lightning 8+", boat_type="8+")
+    team_mine = Team(name="My Club C4+", boat_type="C4+")
+    team_other_c4 = Team(name="Other C4+", boat_type="C4+")
+    db_session.add_all([me, team_fast, team_mine, team_other_c4])
+    db_session.flush()
+    db_session.add(TeamMember(team_id=team_mine.id, user_id=me.id, role="member"))
+
+    now = datetime.now(UTC)
+    winning_date = now - timedelta(hours=2)
+    slower_date = now - timedelta(hours=1)
+
+    db_session.add_all(
+        [
+            # team_fast: slower run (newer) with different conditions
+            RaceSession(
+                team_id=team_fast.id,
+                trajectory_id=traj.id,
+                start_time=slower_date - timedelta(minutes=5),
+                end_time=slower_date,
+                total_time_seconds=260.0,
+                average_speed_kmh=14.0,
+                average_stroke_rate=29.0,
+                wind_conditions="N 5 Bft",
+                weather_conditions="Regen",
+            ),
+            # team_fast: WINNING run — leaderboard must pick THIS row's metadata
+            RaceSession(
+                team_id=team_fast.id,
+                trajectory_id=traj.id,
+                start_time=winning_date - timedelta(minutes=4),
+                end_time=winning_date,
+                total_time_seconds=240.0,
+                average_speed_kmh=15.5,
+                average_stroke_rate=32.4,
+                wind_conditions="ZW 2 Bft",
+                weather_conditions="Helder",
+            ),
+            # team_mine: winning run with NULL wind/weather -> should serialize as ""
+            RaceSession(
+                team_id=team_mine.id,
+                trajectory_id=traj.id,
+                start_time=now - timedelta(minutes=30),
+                end_time=now - timedelta(minutes=25),
+                total_time_seconds=255.5,
+                average_speed_kmh=14.1,
+                average_stroke_rate=28.6,
+                wind_conditions=None,
+                weather_conditions=None,
+            ),
+            # team_other_c4: slower C4+
+            RaceSession(
+                team_id=team_other_c4.id,
+                trajectory_id=traj.id,
+                start_time=now - timedelta(minutes=20),
+                end_time=now - timedelta(minutes=15),
+                total_time_seconds=270.0,
+                average_speed_kmh=13.2,
+                average_stroke_rate=27.0,
+                wind_conditions="O 1 Bft",
+                weather_conditions="Bewolkt",
+            ),
+        ]
+    )
+    db_session.commit()
+
+    app.dependency_overrides[get_current_user] = lambda: {"sub": me.keycloak_id}
+
+    # All boats on this trajectory
+    res = client.get("/api/v1/leaderboard/", params={"trajectory_id": str(traj.id)})
+    assert res.status_code == 200
+    entries = res.json()
+    assert len(entries) == 3
+
+    assert entries[0]["position"] == 1
+    assert entries[0]["team"]["name"] == "Lightning 8+"
+    assert entries[0]["wind_conditions"] == "ZW 2 Bft"
+    assert entries[0]["weather_conditions"] == "Helder"
+    assert entries[0]["average_speed_kmh"] == 15.5
+    assert entries[0]["average_stroke_rate"] == 32
+    assert entries[0]["total_time_seconds"] == 240.0
+    assert entries[0]["delta_seconds"] == 0.0
+    assert entries[0]["is_my_team"] is False
+
+    assert entries[1]["position"] == 2
+    assert entries[1]["team"]["name"] == "My Club C4+"
+    assert entries[1]["wind_conditions"] == ""
+    assert entries[1]["weather_conditions"] == ""
+    assert entries[1]["total_time_seconds"] == 255.5
+    assert entries[1]["delta_seconds"] == 15.5
+    assert entries[1]["is_my_team"] is True
+
+    assert entries[2]["position"] == 3
+    assert entries[2]["delta_seconds"] == 30.0
+    assert entries[2]["is_my_team"] is False
+
+    # Filter by boat_type=C4+ -> My Club C4+ is now #1 with delta 0.0
+    res_c4 = client.get(
+        "/api/v1/leaderboard/",
+        params={"trajectory_id": str(traj.id), "boat_type": "C4+"},
+    )
+    assert res_c4.status_code == 200
+    c4_entries = res_c4.json()
+    assert len(c4_entries) == 2
+    assert c4_entries[0]["team"]["name"] == "My Club C4+"
+    assert c4_entries[0]["position"] == 1
+    assert c4_entries[0]["delta_seconds"] == 0.0
+    assert c4_entries[0]["is_my_team"] is True
+    assert c4_entries[1]["team"]["name"] == "Other C4+"
+    assert c4_entries[1]["delta_seconds"] == 14.5

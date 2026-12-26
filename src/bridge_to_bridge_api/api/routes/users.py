@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
+from bridge_to_bridge_api.api.routes.teams import accept_pending_invites
 from bridge_to_bridge_api.auth.keycloak import get_current_user
 from bridge_to_bridge_api.core.database import get_db
 from bridge_to_bridge_api.models.user import User
@@ -27,6 +28,14 @@ def get_user_preferences(
         db.add(user)
         db.commit()
         db.refresh(user)
+    else:
+        token_email = current_user.get("email")
+        if not user.email and isinstance(token_email, str) and token_email:
+            user.email = token_email
+            db.commit()
+            db.refresh(user)
+
+    accept_pending_invites(db, user)
     return user
 
 

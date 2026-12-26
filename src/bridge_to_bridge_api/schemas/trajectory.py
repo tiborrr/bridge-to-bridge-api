@@ -33,3 +33,14 @@ class TrajectoryResponse(TrajectoryBase):
     id: UUID
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class TrajectoryBenchmark(BaseModel):
+    trajectory_id: str
+    team_best_time_seconds: float | None = None
+    team_best_speed_kmh: float | None = None
+    team_best_team_name: str | None = None
+    course_record_time_seconds: float | None = None
+    course_record_speed_kmh: float | None = None
+    course_record_team_name: str | None = None
+    course_record_boat_type: str | None = None

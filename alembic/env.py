@@ -18,6 +18,7 @@ import sys
 # Add src to sys.path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../src")))
 
+import bridge_to_bridge_api.models.race_session
 import bridge_to_bridge_api.models.team
 import bridge_to_bridge_api.models.trajectory
 import bridge_to_bridge_api.models.user
