@@ -415,3 +415,376 @@ def test_leaderboard_winning_row_delta_my_team_and_boat_type_filter(
     assert c4_entries[0]["is_my_team"] is True
     assert c4_entries[1]["team"]["name"] == "Other C4+"
     assert c4_entries[1]["delta_seconds"] == 14.5
+
+
+def test_history_idempotency_validity_splits_and_nullable_averages(
+    client: TestClient, db_session: Session
+):
+    leader = User(
+        keycloak_id="idem-leader", email="idem.leader@example.com", name="Lead"
+    )
+    teammate = User(keycloak_id="idem-mate", email="idem.mate@example.com", name="Mate")
+    team = Team(name="Idempotent Crew", boat_type="8+")
+    traj = _make_trajectory(db_session, "Idempotent Segment")
+
+    db_session.add_all([leader, teammate, team])
+    db_session.flush()
+    db_session.add_all(
+        [
+            TeamMember(team_id=team.id, user_id=leader.id, role="leader"),
+            TeamMember(team_id=team.id, user_id=teammate.id, role="member"),
+        ]
+    )
+    db_session.commit()
+
+    now = datetime.now(UTC)
+    app.dependency_overrides[get_current_user] = lambda: {"sub": leader.keycloak_id}
+
+    splits_payload = [
+        {"distance_m": 500, "elapsed_seconds": 100.2, "speed_kmh": 14.5},
+        {"distance_m": 1000, "elapsed_seconds": 202.8, "speed_kmh": 14.1},
+    ]
+
+    # First save with client_session_id, nullable averages, splits, personal sync stats
+    payload = {
+        "team_id": str(team.id),
+        "trajectory_id": str(traj.id),
+        "start_time": (now - timedelta(minutes=5)).isoformat(),
+        "end_time": now.isoformat(),
+        "total_time_seconds": 295.0,
+        "average_speed_kmh": None,
+        "average_stroke_rate": None,
+        "client_session_id": "client-run-abc-123",
+        "timing_source": "gate",
+        "splits": splits_payload,
+        "personal_sync_pct": 91.5,
+        "personal_avg_offset_ms": -14.2,
+    }
+    res1 = client.post("/api/v1/history/", json=payload)
+    assert res1.status_code == 200
+    body1 = res1.json()
+    assert body1["client_session_id"] == "client-run-abc-123"
+    assert body1["timing_source"] == "gate"
+    assert body1["is_valid_for_ranking"] is True
+    assert body1["is_personal_best"] is True
+    assert body1["average_speed_kmh"] is None
+    assert body1["average_stroke_rate"] is None
+    assert body1["splits"] == splits_payload
+    assert body1["personal_sync_pct"] == 91.5
+    assert body1["personal_avg_offset_ms"] == -14.2
+
+    # Retry with same client_session_id by same user -> returns SAME row, no duplicate
+    res_retry = client.post("/api/v1/history/", json=payload)
+    assert res_retry.status_code == 200
+    assert res_retry.json()["id"] == body1["id"]
+
+    # Retry with same client_session_id by teammate on same team -> SAME row
+    app.dependency_overrides[get_current_user] = lambda: {"sub": teammate.keycloak_id}
+    res_mate_retry = client.post("/api/v1/history/", json=payload)
+    assert res_mate_retry.status_code == 200
+    assert res_mate_retry.json()["id"] == body1["id"]
+
+    # Faster manual, partial, and simulated runs (even if client sends is_valid=True)
+    # MUST force is_valid_for_ranking=False and MUST NOT steal PB or leaderboard!
+    app.dependency_overrides[get_current_user] = lambda: {"sub": leader.keycloak_id}
+    invalid_ids: list[str] = []
+    for idx, source in enumerate(("manual", "partial", "simulated")):
+        res_inv = client.post(
+            "/api/v1/history/",
+            json={
+                "team_id": str(team.id),
+                "trajectory_id": str(traj.id),
+                "start_time": (now - timedelta(minutes=3 - idx)).isoformat(),
+                "end_time": (now + timedelta(seconds=idx + 1)).isoformat(),
+                "total_time_seconds": 180.0 + idx,  # much faster than 295.0!
+                "timing_source": source,
+                "is_valid_for_ranking": True,  # server must override to False
+            },
+        )
+        assert res_inv.status_code == 200
+        inv_body = res_inv.json()
+        assert inv_body["timing_source"] == source
+        assert inv_body["is_valid_for_ranking"] is False
+        assert inv_body["is_personal_best"] is False
+        assert inv_body["splits"] == []
+        invalid_ids.append(inv_body["id"])
+
+    # GET /api/v1/history/ returns all 4 runs, with ONLY the gate run marked PB
+    hist = client.get("/api/v1/history/", params={"trajectory_id": str(traj.id)})
+    assert hist.status_code == 200
+    hist_by_id = {item["id"]: item for item in hist.json()}
+    assert len(hist_by_id) == 4
+    assert hist_by_id[body1["id"]]["is_personal_best"] is True
+    for inv_id in invalid_ids:
+        assert hist_by_id[inv_id]["is_personal_best"] is False
+
+    # GET /api/v1/leaderboard/ includes ONLY the valid gate run (with nullable averages)
+    lb = client.get("/api/v1/leaderboard/", params={"trajectory_id": str(traj.id)})
+    assert lb.status_code == 200
+    lb_items = lb.json()
+    assert len(lb_items) == 1
+    assert lb_items[0]["total_time_seconds"] == 295.0
+    assert lb_items[0]["average_speed_kmh"] is None
+    assert lb_items[0]["average_stroke_rate"] is None
+
+
+def test_history_total_time_validation_and_idempotent_metadata_merge(
+    client: TestClient, db_session: Session
+):
+    leader = User(
+        keycloak_id="merge-leader", email="merge.leader@example.com", name="Lead"
+    )
+    team = Team(name="Merge Crew", boat_type="C4+")
+    traj = _make_trajectory(db_session, "Merge Segment")
+    db_session.add_all([leader, team])
+    db_session.flush()
+    db_session.add(TeamMember(team_id=team.id, user_id=leader.id, role="leader"))
+    db_session.commit()
+
+    now = datetime.now(UTC)
+    app.dependency_overrides[get_current_user] = lambda: {"sub": leader.keycloak_id}
+
+    # Invalid total_time_seconds (<= 0 or > 86400) -> 422
+    for bad_time in (-5.0, 0.0, 86401.0):
+        res_bad = client.post(
+            "/api/v1/history/",
+            json={
+                "team_id": str(team.id),
+                "trajectory_id": str(traj.id),
+                "start_time": (now - timedelta(minutes=5)).isoformat(),
+                "end_time": now.isoformat(),
+                "total_time_seconds": bad_time,
+            },
+        )
+        assert res_bad.status_code == 422
+
+    # Initial save succeeds on server without wind/weather/notes/splits/personal sync
+    base_payload = {
+        "team_id": str(team.id),
+        "trajectory_id": str(traj.id),
+        "start_time": (now - timedelta(minutes=5)).isoformat(),
+        "end_time": now.isoformat(),
+        "total_time_seconds": 302.5,
+        "client_session_id": "retry-merge-run-1",
+        "timing_source": "gate",
+    }
+    res_initial = client.post("/api/v1/history/", json=base_payload)
+    assert res_initial.status_code == 200
+    initial_body = res_initial.json()
+    assert initial_body["wind_conditions"] is None
+    assert initial_body["weather_conditions"] is None
+    assert initial_body["notes"] is None
+    assert initial_body["splits"] == []
+    assert initial_body["personal_sync_pct"] is None
+    assert initial_body["personal_avg_offset_ms"] is None
+
+    # Retry after lost HTTP response carries wind, weather, notes, splits, personal sync
+    splits_data = [{"distance_m": 500, "elapsed_seconds": 101.0}]
+    res_merge = client.post(
+        "/api/v1/history/",
+        json={
+            **base_payload,
+            "wind_conditions": "NW 4 Bft",
+            "weather_conditions": "Half bewolkt",
+            "notes": "Strong push through second bridge",
+            "splits": splits_data,
+            "personal_sync_pct": 88.4,
+            "personal_avg_offset_ms": 11.2,
+        },
+    )
+    assert res_merge.status_code == 200
+    merged_body = res_merge.json()
+    assert merged_body["id"] == initial_body["id"]
+    assert merged_body["wind_conditions"] == "NW 4 Bft"
+    assert merged_body["weather_conditions"] == "Half bewolkt"
+    assert merged_body["notes"] == "Strong push through second bridge"
+    assert merged_body["splits"] == splits_data
+    assert merged_body["personal_sync_pct"] == 88.4
+    assert merged_body["personal_avg_offset_ms"] == 11.2
+
+    # A later retry with empty/None optional fields MUST NOT clobber merged metadata
+    res_empty_retry = client.post(
+        "/api/v1/history/",
+        json={
+            **base_payload,
+            "wind_conditions": "   ",
+            "weather_conditions": "",
+            "notes": None,
+            "splits": [],
+        },
+    )
+    assert res_empty_retry.status_code == 200
+    after_empty = res_empty_retry.json()
+    assert after_empty["id"] == initial_body["id"]
+    assert after_empty["wind_conditions"] == "NW 4 Bft"
+    assert after_empty["weather_conditions"] == "Half bewolkt"
+    assert after_empty["notes"] == "Strong push through second bridge"
+    assert after_empty["splits"] == splits_data
+    assert after_empty["personal_sync_pct"] == 88.4
+    assert after_empty["personal_avg_offset_ms"] == 11.2
+
+    # Verify DB still contains exactly 1 row for this trajectory
+    hist = client.get("/api/v1/history/", params={"trajectory_id": str(traj.id)})
+    assert hist.status_code == 200
+    assert len(hist.json()) == 1
+    assert hist.json()[0]["notes"] == "Strong push through second bridge"
+
+
+def test_history_gate_precedence_no_clobber_and_start_time_guard(
+    client: TestClient, db_session: Session
+):
+    steer = User(keycloak_id="prec-steer", email="prec.steer@example.com", name="Steer")
+    rower = User(keycloak_id="prec-rower", email="prec.rower@example.com", name="Rower")
+    team = Team(name="Precedence Crew", boat_type="8+")
+    traj = _make_trajectory(db_session, "Precedence Course")
+    db_session.add_all([steer, rower, team])
+    db_session.flush()
+    db_session.add_all(
+        [
+            TeamMember(team_id=team.id, user_id=steer.id, role="leader"),
+            TeamMember(team_id=team.id, user_id=rower.id, role="member"),
+        ]
+    )
+    db_session.commit()
+
+    run1_start = datetime.now(UTC) - timedelta(minutes=25)
+    run1_end = run1_start + timedelta(seconds=310.0)
+    rower_splits = [{"distance_m": 500, "elapsed_seconds": 109.5}]
+    steer_splits = [
+        {"distance_m": 500, "elapsed_seconds": 98.2},
+        {"distance_m": 1000, "elapsed_seconds": 197.6},
+    ]
+
+    # 1. Rower's manual fallback arrives FIRST while Steer lost 4G
+    app.dependency_overrides[get_current_user] = lambda: {"sub": rower.keycloak_id}
+    res_rower_first = client.post(
+        "/api/v1/history/",
+        json={
+            "team_id": str(team.id),
+            "trajectory_id": str(traj.id),
+            "start_time": run1_start.isoformat(),
+            "end_time": run1_end.isoformat(),
+            "total_time_seconds": 310.0,
+            "average_speed_kmh": 12.1,
+            "average_stroke_rate": 28.0,
+            "client_session_id": "shared-run-id-42",
+            "timing_source": "manual",
+            "splits": rower_splits,
+            "personal_sync_pct": 89.2,
+            "personal_avg_offset_ms": -9.5,
+        },
+    )
+    assert res_rower_first.status_code == 200
+    b1 = res_rower_first.json()
+    assert b1["timing_source"] == "manual"
+    assert b1["is_valid_for_ranking"] is False
+    assert b1["total_time_seconds"] == 310.0
+
+    # 2. Steer's canonical gate run arrives SECOND with same client_session_id
+    # -> MUST upgrade timing, validity, and splits while preserving rower personal sync
+    app.dependency_overrides[get_current_user] = lambda: {"sub": steer.keycloak_id}
+    res_steer_gate = client.post(
+        "/api/v1/history/",
+        json={
+            "team_id": str(team.id),
+            "trajectory_id": str(traj.id),
+            "start_time": (run1_start + timedelta(seconds=2)).isoformat(),
+            "end_time": (run1_start + timedelta(seconds=294.4)).isoformat(),
+            "total_time_seconds": 292.4,
+            "average_speed_kmh": 13.9,
+            "average_stroke_rate": 29.8,
+            "sync_score": 94,
+            "client_session_id": "shared-run-id-42",
+            "timing_source": "gate",
+            "splits": steer_splits,
+            "wind_conditions": "ZW 2 Bft",
+        },
+    )
+    assert res_steer_gate.status_code == 200
+    b2 = res_steer_gate.json()
+    assert b2["id"] == b1["id"]
+    assert b2["timing_source"] == "gate"
+    assert b2["is_valid_for_ranking"] is True
+    assert b2["is_personal_best"] is True
+    assert b2["total_time_seconds"] == 292.4
+    assert b2["average_speed_kmh"] == 13.9
+    assert b2["average_stroke_rate"] == 30
+    assert b2["sync_score"] == 94
+    assert b2["splits"] == steer_splits
+    assert b2["wind_conditions"] == "ZW 2 Bft"
+    assert b2["personal_sync_pct"] == 89.2
+    assert b2["personal_avg_offset_ms"] == -9.5
+
+    # 3. Subsequent rower retry MUST NOT clobber Steer's gate time, splits, or wind,
+    # while filling previously missing notes
+    app.dependency_overrides[get_current_user] = lambda: {"sub": rower.keycloak_id}
+    res_rower_retry = client.post(
+        "/api/v1/history/",
+        json={
+            "team_id": str(team.id),
+            "trajectory_id": str(traj.id),
+            "start_time": run1_start.isoformat(),
+            "end_time": run1_end.isoformat(),
+            "total_time_seconds": 315.0,
+            "client_session_id": "shared-run-id-42",
+            "timing_source": "manual",
+            "splits": [{"distance_m": 500, "elapsed_seconds": 120.0}],
+            "wind_conditions": "N 6 Bft",
+            "notes": "Felt smooth through the middle 1k",
+        },
+    )
+    assert res_rower_retry.status_code == 200
+    b3 = res_rower_retry.json()
+    assert b3["id"] == b1["id"]
+    assert b3["timing_source"] == "gate"
+    assert b3["is_valid_for_ranking"] is True
+    assert b3["total_time_seconds"] == 292.4
+    assert b3["splits"] == steer_splits
+    assert b3["wind_conditions"] == "ZW 2 Bft"
+    assert b3["notes"] == "Felt smooth through the middle 1k"
+
+    # 4. Reused client_session_id for Run 2 (>120s different start_time) MUST NOT
+    # swallow Run 2 into Run 1 — creates a separate row with disambiguated ID!
+    run2_start = run1_start + timedelta(minutes=15)
+    app.dependency_overrides[get_current_user] = lambda: {"sub": steer.keycloak_id}
+    res_run2 = client.post(
+        "/api/v1/history/",
+        json={
+            "team_id": str(team.id),
+            "trajectory_id": str(traj.id),
+            "start_time": run2_start.isoformat(),
+            "end_time": (run2_start + timedelta(seconds=288.0)).isoformat(),
+            "total_time_seconds": 288.0,
+            "average_speed_kmh": 14.2,
+            "average_stroke_rate": 30.5,
+            "client_session_id": "shared-run-id-42",
+            "timing_source": "gate",
+        },
+    )
+    assert res_run2.status_code == 200
+    b_run2 = res_run2.json()
+    assert b_run2["id"] != b1["id"]
+    assert b_run2["client_session_id"].startswith("shared-run-id-42__dup_")
+    assert len(b_run2["client_session_id"]) <= 64
+    assert b_run2["total_time_seconds"] == 288.0
+    assert b_run2["is_personal_best"] is True
+
+    # Retrying Run 2 with the exact same start_time stays idempotent (still 2 rows)
+    res_run2_retry = client.post(
+        "/api/v1/history/",
+        json={
+            "team_id": str(team.id),
+            "trajectory_id": str(traj.id),
+            "start_time": run2_start.isoformat(),
+            "end_time": (run2_start + timedelta(seconds=288.0)).isoformat(),
+            "total_time_seconds": 288.0,
+            "client_session_id": "shared-run-id-42",
+            "timing_source": "gate",
+        },
+    )
+    assert res_run2_retry.status_code == 200
+    assert res_run2_retry.json()["id"] == b_run2["id"]
+
+    hist = client.get("/api/v1/history/", params={"trajectory_id": str(traj.id)})
+    assert hist.status_code == 200
+    assert len(hist.json()) == 2
