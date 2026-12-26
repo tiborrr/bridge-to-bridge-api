@@ -4,15 +4,26 @@ from fastapi.testclient import TestClient
 from keycloak import KeycloakAdmin
 from sqlalchemy.orm import Session
 
-from bridge_to_bridge_api.auth.keycloak import get_current_user, get_keycloak_admin
+from bridge_to_bridge_api.auth.keycloak import (
+    get_current_user,
+    get_current_user_ws,
+    get_keycloak_admin,
+)
 from bridge_to_bridge_api.main import app
 from bridge_to_bridge_api.models.team import Team, TeamMember
 from bridge_to_bridge_api.models.user import User
 
 
-def test_team_websocket(client: TestClient):
-    team_id = "test_team_123"
-    with client.websocket_connect(f"/ws/team/{team_id}") as websocket:
+def test_team_websocket(client: TestClient, db_session: Session):
+    member = User(keycloak_id="ws-team-sub", email="ws.team@example.com", name="Stroke")
+    team = Team(name="WS Test Team", boat_type="8+")
+    db_session.add_all([member, team])
+    db_session.flush()
+    db_session.add(TeamMember(team_id=team.id, user_id=member.id, role="member"))
+    db_session.commit()
+
+    app.dependency_overrides[get_current_user_ws] = lambda: {"sub": member.keycloak_id}
+    with client.websocket_connect(f"/ws/team/{team.id}") as websocket:
         # Simulate stroke seat sending data
         payload = {"role": "stroke", "spm": 34, "catch_time": 1000}
         websocket.send_json(payload)

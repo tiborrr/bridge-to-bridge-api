@@ -2,11 +2,31 @@ import json
 import logging
 import statistics
 import time
-from collections.abc import Callable
+import uuid
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import lru_cache
 
-from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect
+from fastapi import (
+    APIRouter,
+    Depends,
+    WebSocket,
+    WebSocketDisconnect,
+    WebSocketException,
+)
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from bridge_to_bridge_api.api.routes.teams import accept_pending_invites
+from bridge_to_bridge_api.auth.keycloak import (
+    WS_CLOSE_FORBIDDEN,
+    WS_CLOSE_UNAUTHORIZED,
+    get_current_user_ws,
+)
+from bridge_to_bridge_api.core.database import get_db
+from bridge_to_bridge_api.models.team import Team, TeamMember
+from bridge_to_bridge_api.models.user import User
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -305,13 +325,92 @@ def get_connection_manager() -> ConnectionManager:
     return ConnectionManager()
 
 
+@contextmanager
+def _handshake_db_session(websocket: WebSocket) -> Generator[Session, None, None]:
+    """Open a DB session only for the WS handshake so connections aren't pinned."""
+    db_dep = websocket.app.dependency_overrides.get(get_db, get_db)
+    resource = db_dep()
+    if isinstance(resource, Session):
+        yield resource
+        return
+    try:
+        yield next(resource)
+    finally:
+        resource.close()
+
+
+def _parse_team_uuid(team_id: str) -> uuid.UUID:
+    try:
+        return uuid.UUID(team_id)
+    except ValueError as exc:
+        raise WebSocketException(
+            code=WS_CLOSE_FORBIDDEN,
+            reason="Invalid team ID",
+        ) from exc
+
+
+def _authorize_team_member(
+    db: Session,
+    team_uuid: uuid.UUID,
+    current_user: dict[str, object],
+) -> None:
+    keycloak_id = current_user.get("sub")
+    if not isinstance(keycloak_id, str) or not keycloak_id:
+        raise WebSocketException(
+            code=WS_CLOSE_UNAUTHORIZED,
+            reason="Invalid authentication token payload",
+        )
+
+    user = db.scalar(select(User).where(User.keycloak_id == keycloak_id))
+    if user is None:
+        raise WebSocketException(
+            code=WS_CLOSE_FORBIDDEN,
+            reason="Not a member of this team",
+        )
+
+    membership = db.scalar(
+        select(TeamMember)
+        .join(Team, Team.id == TeamMember.team_id)
+        .where(
+            TeamMember.team_id == team_uuid,
+            TeamMember.user_id == user.id,
+        )
+    )
+    if membership is None:
+        token_email = current_user.get("email")
+        if not user.email and isinstance(token_email, str) and token_email:
+            user.email = token_email
+            db.commit()
+        if accept_pending_invites(db, user) > 0:
+            membership = db.scalar(
+                select(TeamMember)
+                .join(Team, Team.id == TeamMember.team_id)
+                .where(
+                    TeamMember.team_id == team_uuid,
+                    TeamMember.user_id == user.id,
+                )
+            )
+
+    if membership is None:
+        raise WebSocketException(
+            code=WS_CLOSE_FORBIDDEN,
+            reason="Not a member of this team",
+        )
+
+
 @router.websocket("/{team_id}")
 async def team_websocket(
     websocket: WebSocket,
     team_id: str,
+    current_user: dict[str, object] = Depends(get_current_user_ws),
     manager: ConnectionManager = Depends(get_connection_manager),
 ):
-    await manager.connect(websocket, team_id)
+    team_uuid = _parse_team_uuid(team_id)
+    with _handshake_db_session(websocket) as db:
+        _authorize_team_member(db, team_uuid, current_user)
+
+    room_id = str(team_uuid)
+    await manager.connect(websocket, room_id)
     try:
         while True:
             data = await websocket.receive_text()
@@ -337,9 +436,9 @@ async def team_websocket(
                 continue
 
             if msg_type == "boat_status" or payload.get("role") == "steer":
-                manager.handle_boat_status(team_id, payload)
-                response = manager.build_team_update(team_id)
-                await manager.broadcast_to_team(response, team_id)
+                manager.handle_boat_status(room_id, payload)
+                response = manager.build_team_update(room_id)
+                await manager.broadcast_to_team(response, room_id)
                 continue
 
             if msg_type == "rower_telemetry" or any(
@@ -353,9 +452,9 @@ async def team_websocket(
                     "role",
                 )
             ):
-                manager.handle_rower_telemetry(team_id, websocket, payload)
-                response = manager.build_team_update(team_id)
-                await manager.broadcast_to_team(response, team_id)
+                manager.handle_rower_telemetry(room_id, websocket, payload)
+                response = manager.build_team_update(room_id)
+                await manager.broadcast_to_team(response, room_id)
 
     except WebSocketDisconnect:
-        manager.disconnect(websocket, team_id)
+        manager.disconnect(websocket, room_id)
