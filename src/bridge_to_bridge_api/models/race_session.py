@@ -32,3 +32,5 @@ class RaceSession(Base):
 
     wind_conditions: Mapped[str | None] = mapped_column(default=None)
     weather_conditions: Mapped[str | None] = mapped_column(default=None)
+    sync_score: Mapped[int | None] = mapped_column(default=None)
+    notes: Mapped[str | None] = mapped_column(default=None)
