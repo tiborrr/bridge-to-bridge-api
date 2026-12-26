@@ -235,6 +235,8 @@ def test_ws_accepts_member_via_query_token_for_ping_telemetry_and_boat_status(
             "started_by_gate": True,
             "saved_session_id": None,
             "is_reset": False,
+            "cancelled_run_id": None,
+            "reset_sequence": 0,
             "steer_connected": True,
             "updated_at_ms": 1_700_000_500_500,
             "sequence": 1,
@@ -515,10 +517,8 @@ def test_ws_median_reference_without_stroke(client: TestClient, db_session: Sess
             ws3.receive_json()
 
         offsets = {p["seat"]: p["offset_ms"] for p in last["seat_precisions"]}
-        # Circular phase mean of [10000, 10020, 10100] at 28 SPM is ~10040.0
-        assert abs(offsets[1] - (-40.0)) <= 1.0
-        assert abs(offsets[2] - (-20.0)) <= 1.0
-        assert abs(offsets[3] - 60.0) <= 1.0
+        # Group median of same-stroke catches [10000, 10020, 10100] is 10020.0
+        assert offsets == {3: 80.0, 2: 0.0, 1: -20.0}
         assert last["stroke_spm"] == 28.0
         assert last["rate_source"] == "average"
         assert last["active_rowers"] == 3
@@ -588,6 +588,8 @@ def test_ws_boat_status_stale_pruning_and_disconnect(
                 "started_by_gate": None,
                 "saved_session_id": None,
                 "is_reset": False,
+                "cancelled_run_id": None,
+                "reset_sequence": 0,
                 "steer_connected": True,
                 "updated_at_ms": 10_000_000,
                 "sequence": 1,
@@ -886,13 +888,57 @@ def test_ws_steer_expiry_reset_run_saved_and_disconnect(
                 "started_by_gate": False,
                 "saved_session_id": None,
                 "is_reset": True,
+                "cancelled_run_id": "run-abc-777",
+                "reset_sequence": 1,
                 "steer_connected": True,
                 "updated_at_ms": 20_010_000,
                 "sequence": 2,
             }
 
+            # Subsequent 1 Hz waiting boat_status frames MUST preserve cancelled_run_id
+            # and reset_sequence so phones reconnecting 2s later still see the reset!
+            clock.advance(2.0)  # now = 20_012.0
+            ws_steer.send_json(
+                {
+                    "type": "boat_status",
+                    "speed_kmh": 0.2,
+                    "race_state": "waiting",
+                    "elapsed_seconds": 0.0,
+                    "distance_to_target_m": 2000.0,
+                }
+            )
+            u_waiting_after_reset = ws_rower.receive_json()
+            ws_steer.receive_json()
+            assert u_waiting_after_reset["boat_status"]["is_reset"] is False
+            assert (
+                u_waiting_after_reset["boat_status"]["cancelled_run_id"]
+                == "run-abc-777"
+            )
+            assert u_waiting_after_reset["boat_status"]["reset_sequence"] == 1
+            assert u_waiting_after_reset["boat_status"]["sequence"] == 3
+
+            # Starting a genuinely new run_id in racing clears cancelled_run_id
+            clock.advance(1.0)  # now = 20_013.0
+            ws_steer.send_json(
+                {
+                    "type": "boat_status",
+                    "speed_kmh": 13.5,
+                    "race_state": "racing",
+                    "elapsed_seconds": 1.0,
+                    "distance_to_target_m": 1990.0,
+                    "run_id": "run-new-999",
+                    "started_by_gate": True,
+                }
+            )
+            u_new_run = ws_rower.receive_json()
+            ws_steer.receive_json()
+            assert u_new_run["boat_status"]["run_id"] == "run-new-999"
+            assert u_new_run["boat_status"]["cancelled_run_id"] is None
+            assert u_new_run["boat_status"]["reset_sequence"] == 1
+            assert u_new_run["boat_status"]["sequence"] == 4
+
             # Steer finishes and emits run_saved -> saved_session_id recorded
-            clock.advance(5.0)  # now = 20_015.0
+            clock.advance(2.0)  # now = 20_015.0
             ws_steer.send_json(
                 {
                     "type": "run_saved",
@@ -908,7 +954,7 @@ def test_ws_steer_expiry_reset_run_saved_and_disconnect(
             assert u_saved["boat_status"]["saved_session_id"] == "sess-9876"
             assert u_saved["boat_status"]["is_reset"] is False
             assert u_saved["boat_status"]["steer_connected"] is True
-            assert u_saved["boat_status"]["sequence"] == 3
+            assert u_saved["boat_status"]["sequence"] == 5
             assert u_saved["boat_status"]["updated_at_ms"] == 20_015_000
 
         # Steer disconnects -> rowers IMMEDIATELY receive steer_connected=False
@@ -917,7 +963,7 @@ def test_ws_steer_expiry_reset_run_saved_and_disconnect(
         assert u_disc["type"] == "team_update"
         assert u_disc["boat_status"]["steer_connected"] is False
         assert u_disc["boat_status"]["saved_session_id"] == "sess-9876"
-        assert u_disc["boat_status"]["sequence"] == 4
+        assert u_disc["boat_status"]["sequence"] == 6
 
 
 def test_ws_eight_rower_1hz_catch_retention_no_flicker():
@@ -1200,3 +1246,221 @@ def test_ws_high_clock_uncertainty_excluded_from_sync(
         assert prec_clean[6]["offset_ms"] == 40.0
         assert prec_clean[7]["offset_ms"] is None  # still excluded (> 60ms)
         assert u_clean["sync_score"] == 90
+
+
+def test_ws_nearest_catch_pairing_under_jitter_and_spm_ramp():
+    """2 oar phones with 4% stroke-to-stroke jitter and a 26->34 SPM ramp.
+
+    Rower is consistently +40ms late on every stroke while reporting asynchronously
+    at 1 Hz (so Slag and Rower frequently hold different latest strokes). Rolling
+    catch pairing must yield ZERO false >80ms episodes.
+    """
+    clock = FakeClock(60_000.0)
+    manager = ConnectionManager(clock=clock)
+    room_id = "ramp-jitter-pair"
+    ws_stroke = object()
+    ws_rower = object()
+
+    # Deterministic +/-4% stroke-to-stroke timing jitter pattern
+    jitter_pattern = (1.04, 0.96, 1.03, 0.97, 1.04, 0.96, 1.02, 0.98)
+    stroke_times_s: list[float] = []
+    stroke_spms: list[float] = []
+    t_s = 60_000.0
+    for idx in range(16):
+        # Ramp linearly from 26 SPM to 34 SPM across 16 strokes
+        spm = 26.0 + (8.0 * idx / 15.0)
+        stroke_times_s.append(t_s)
+        stroke_spms.append(spm)
+        period_s = (60.0 / spm) * jitter_pattern[idx % len(jitter_pattern)]
+        t_s += period_s
+
+    rower_offset_ms = 40.0
+    false_spike_count = 0
+    observed_ticks = 0
+
+    # Simulate asynchronous 1 Hz delivery (Slag at t+0.0s, Rower at t+0.45s)
+    end_s = int(stroke_times_s[-1]) + 1
+    last_stroke_sent = -1
+    last_rower_sent = -1
+    for sec in range(60_000, end_s):
+        # Slag tick
+        clock.now = float(sec)
+        slag_idx = max(
+            (i for i, ts in enumerate(stroke_times_s) if ts <= clock.now),
+            default=-1,
+        )
+        slag_spm = stroke_spms[slag_idx] if slag_idx >= 0 else 26.0
+        slag_payload: dict[str, object] = {
+            "type": "rower_telemetry",
+            "seat_number": 8,
+            "side": "port",
+            "role": "stroke",
+            "spm": round(slag_spm, 1),
+            "clock_uncertainty_ms": 8.0,
+        }
+        if slag_idx > last_stroke_sent:
+            last_stroke_sent = slag_idx
+            slag_payload["catch_server_ms"] = stroke_times_s[slag_idx] * 1000.0
+        manager.handle_rower_telemetry(room_id, ws_stroke, slag_payload)  # ty: ignore[invalid-argument-type]
+
+        if last_rower_sent >= 0:
+            upd = manager.build_team_update(room_id)
+            prec = {
+                p["seat"]: p
+                for p in upd["seat_precisions"]  # ty: ignore[not-iterable]
+            }
+            offset = prec[7]["offset_ms"]
+            assert offset is not None
+            observed_ticks += 1
+            if abs(offset) > 80.0:
+                false_spike_count += 1
+            assert abs(offset - rower_offset_ms) <= 0.5
+
+        # Rower tick 450ms later
+        clock.now = float(sec) + 0.45
+        rower_idx = max(
+            (
+                i
+                for i, ts in enumerate(stroke_times_s)
+                if (ts + rower_offset_ms / 1000.0) <= clock.now
+            ),
+            default=-1,
+        )
+        rower_spm = stroke_spms[rower_idx] if rower_idx >= 0 else 26.0
+        rower_payload: dict[str, object] = {
+            "type": "rower_telemetry",
+            "seat_number": 7,
+            "side": "starboard",
+            "role": "rower",
+            "spm": round(rower_spm, 1),
+            "clock_uncertainty_ms": 9.0,
+        }
+        if rower_idx > last_rower_sent:
+            last_rower_sent = rower_idx
+            rower_payload["catch_server_ms"] = (
+                stroke_times_s[rower_idx] * 1000.0 + rower_offset_ms
+            )
+        manager.handle_rower_telemetry(room_id, ws_rower, rower_payload)  # ty: ignore[invalid-argument-type]
+
+        if last_stroke_sent >= 0 and last_rower_sent >= 0:
+            upd2 = manager.build_team_update(room_id)
+            prec2 = {
+                p["seat"]: p
+                for p in upd2["seat_precisions"]  # ty: ignore[not-iterable]
+            }
+            offset2 = prec2[7]["offset_ms"]
+            assert offset2 is not None
+            observed_ticks += 1
+            if abs(offset2) > 80.0:
+                false_spike_count += 1
+            assert abs(offset2 - rower_offset_ms) <= 0.5
+
+    assert observed_ticks >= 25
+    assert false_spike_count == 0
+
+
+def test_ws_unsynchronized_ntp_slag_excluded_until_synced(
+    client: TestClient, db_session: Session
+):
+    clock = FakeClock(70_000.0)
+    manager = ConnectionManager(clock=clock)
+    team, member = _seed_ws_team_and_member(db_session, slug="ntp-strict-slag")
+    app.dependency_overrides[get_connection_manager] = lambda: manager
+    app.dependency_overrides[get_current_user_ws] = lambda: {"sub": member.keycloak_id}
+
+    with (
+        client.websocket_connect(f"/ws/team/{team.id}") as ws_slag,
+        client.websocket_connect(f"/ws/team/{team.id}") as ws_seven,
+        client.websocket_connect(f"/ws/team/{team.id}") as ws_six,
+    ):
+        # Seats 7 and 6 are NTP-synced (catch_server_ms + clock_uncertainty_ms <= 60)
+        ws_seven.send_json(
+            {
+                "type": "rower_telemetry",
+                "seat_number": 7,
+                "side": "starboard",
+                "role": "rower",
+                "spm": 30.0,
+                "catch_server_ms": 70_000_000.0,
+                "clock_uncertainty_ms": 12.0,
+            }
+        )
+        for ws in (ws_slag, ws_seven, ws_six):
+            ws.receive_json()
+
+        ws_six.send_json(
+            {
+                "type": "rower_telemetry",
+                "seat_number": 6,
+                "side": "port",
+                "role": "rower",
+                "spm": 30.0,
+                "catch_server_ms": 70_000_040.0,
+                "clock_uncertainty_ms": 16.0,
+            }
+        )
+        for ws in (ws_slag, ws_seven, ws_six):
+            ws.receive_json()
+
+        # Slag hasn't completed ping/pong yet -> sends fallback pick_in_time_ms
+        # without catch_server_ms / clock_uncertainty_ms -> MUST be excluded!
+        ws_slag.send_json(
+            {
+                "type": "rower_telemetry",
+                "seat_number": 8,
+                "side": "port",
+                "role": "stroke",
+                "spm": 30.0,
+                "client_sent_ms": 70_000_100.0,
+                "pick_in_time_ms": 70_000_000.0,
+            }
+        )
+        u_unsynced = ws_slag.receive_json()
+        ws_seven.receive_json()
+        ws_six.receive_json()
+        assert u_unsynced["reference_source"] == "median"
+        prec_unsynced = {p["seat"]: p for p in u_unsynced["seat_precisions"]}
+        assert prec_unsynced[8]["offset_ms"] is None
+        assert prec_unsynced[7]["offset_ms"] == -20.0
+        assert prec_unsynced[6]["offset_ms"] == 20.0
+
+        # Slag sends catch_server_ms but STILL has clock_uncertainty_ms=None -> excluded
+        ws_slag.send_json(
+            {
+                "type": "rower_telemetry",
+                "seat_number": 8,
+                "side": "port",
+                "role": "stroke",
+                "spm": 30.0,
+                "catch_server_ms": 70_000_000.0,
+                "clock_uncertainty_ms": None,
+            }
+        )
+        u_no_uncert = ws_slag.receive_json()
+        ws_seven.receive_json()
+        ws_six.receive_json()
+        assert u_no_uncert["reference_source"] == "median"
+        prec_no_uncert = {p["seat"]: p for p in u_no_uncert["seat_precisions"]}
+        assert prec_no_uncert[8]["offset_ms"] is None
+
+        # Slag completes NTP ping/pong (clock_uncertainty_ms=11.0) -> becomes reference
+        ws_slag.send_json(
+            {
+                "type": "rower_telemetry",
+                "seat_number": 8,
+                "side": "port",
+                "role": "stroke",
+                "spm": 30.0,
+                "catch_server_ms": 70_000_000.0,
+                "clock_uncertainty_ms": 11.0,
+            }
+        )
+        u_synced = ws_slag.receive_json()
+        ws_seven.receive_json()
+        ws_six.receive_json()
+        assert u_synced["reference_source"] == "stroke"
+        assert u_synced["reference_clock_uncertainty_ms"] == 11.0
+        prec_synced = {p["seat"]: p for p in u_synced["seat_precisions"]}
+        assert prec_synced[8]["offset_ms"] == 0.0
+        assert prec_synced[7]["offset_ms"] == 0.0
+        assert prec_synced[6]["offset_ms"] == 40.0

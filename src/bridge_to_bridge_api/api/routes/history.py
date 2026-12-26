@@ -1,5 +1,6 @@
 import json
 import uuid
+from datetime import UTC, datetime
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -35,6 +36,38 @@ def _parse_uuid(value: str, field_name: str) -> uuid.UUID:
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=f"Invalid UUID for {field_name}",
         ) from exc
+
+
+def _as_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def _find_existing_by_client_session_id(
+    db: Session,
+    client_session_id: str,
+    team_uuid: uuid.UUID,
+    user_id: uuid.UUID,
+) -> RaceSession | None:
+    existing = db.scalar(
+        select(RaceSession).where(
+            RaceSession.client_session_id == client_session_id,
+            RaceSession.team_id == team_uuid,
+        )
+    )
+    if existing is None:
+        existing = db.scalar(
+            select(RaceSession).where(
+                RaceSession.client_session_id == client_session_id,
+                RaceSession.user_id == user_id,
+            )
+        )
+    return existing
+
+
+def _is_blank_text(value: str | None) -> bool:
+    return value is None or not value.strip()
 
 
 def _parse_splits(splits_json: str | None) -> list[dict[str, object]]:
@@ -236,39 +269,76 @@ async def create_history(
         if data.client_session_id is not None
         else None
     )
+    incoming_is_valid = data.timing_source == "gate" and (
+        data.is_valid_for_ranking is not False
+    )
 
     if normalized_client_session_id is not None:
-        existing_session = db.scalar(
-            select(RaceSession).where(
-                RaceSession.client_session_id == normalized_client_session_id,
-                RaceSession.team_id == team_uuid,
-            )
+        existing_session = _find_existing_by_client_session_id(
+            db, normalized_client_session_id, team_uuid, db_user.id
         )
-        if existing_session is None:
-            existing_session = db.scalar(
-                select(RaceSession).where(
-                    RaceSession.client_session_id == normalized_client_session_id,
-                    RaceSession.user_id == db_user.id,
+        if existing_session is not None:
+            existing_utc = _as_utc(existing_session.start_time)
+            incoming_utc = _as_utc(data.start_time)
+            if abs((existing_utc - incoming_utc).total_seconds()) > 120.0:
+                suffix = f"__dup_{int(incoming_utc.timestamp())}"
+                max_prefix = 64 - len(suffix)
+                normalized_client_session_id = (
+                    f"{normalized_client_session_id[:max_prefix]}{suffix}"
                 )
-            )
+                existing_session = _find_existing_by_client_session_id(
+                    db, normalized_client_session_id, team_uuid, db_user.id
+                )
+
         if existing_session is not None:
             merged = False
-            if data.wind_conditions is not None and data.wind_conditions.strip():
-                existing_session.wind_conditions = data.wind_conditions
+            is_gate_upgrade = (
+                data.timing_source == "gate"
+                and incoming_is_valid
+                and existing_session.timing_source != "gate"
+            )
+            if is_gate_upgrade:
+                existing_session.start_time = data.start_time
+                existing_session.end_time = data.end_time
+                existing_session.total_time_seconds = data.total_time_seconds
+                existing_session.average_speed_kmh = data.average_speed_kmh
+                existing_session.average_stroke_rate = data.average_stroke_rate
+                if data.sync_score is not None:
+                    existing_session.sync_score = data.sync_score
+                existing_session.timing_source = data.timing_source
+                existing_session.is_valid_for_ranking = True
+                if data.splits:
+                    existing_session.splits_json = json.dumps(data.splits)
                 merged = True
-            if data.weather_conditions is not None and data.weather_conditions.strip():
-                existing_session.weather_conditions = data.weather_conditions
-                merged = True
-            if data.notes is not None and data.notes.strip():
-                existing_session.notes = data.notes
-                merged = True
-            if data.splits:
+            elif data.splits and not _parse_splits(existing_session.splits_json):
                 existing_session.splits_json = json.dumps(data.splits)
                 merged = True
-            if data.personal_sync_pct is not None:
+
+            if _is_blank_text(existing_session.wind_conditions) and not _is_blank_text(
+                data.wind_conditions
+            ):
+                existing_session.wind_conditions = data.wind_conditions
+                merged = True
+            if _is_blank_text(
+                existing_session.weather_conditions
+            ) and not _is_blank_text(data.weather_conditions):
+                existing_session.weather_conditions = data.weather_conditions
+                merged = True
+            if _is_blank_text(existing_session.notes) and not _is_blank_text(
+                data.notes
+            ):
+                existing_session.notes = data.notes
+                merged = True
+            if (
+                existing_session.personal_sync_pct is None
+                and data.personal_sync_pct is not None
+            ):
                 existing_session.personal_sync_pct = data.personal_sync_pct
                 merged = True
-            if data.personal_avg_offset_ms is not None:
+            if (
+                existing_session.personal_avg_offset_ms is None
+                and data.personal_avg_offset_ms is not None
+            ):
                 existing_session.personal_avg_offset_ms = data.personal_avg_offset_ms
                 merged = True
             if merged:
@@ -286,9 +356,6 @@ async def create_history(
                 is_personal_best=_is_personal_best(db, existing_session),
             )
 
-    is_valid_for_ranking = data.timing_source == "gate" and (
-        data.is_valid_for_ranking is not False
-    )
     splits_json = json.dumps(data.splits) if data.splits is not None else None
 
     new_session = RaceSession(
@@ -306,7 +373,7 @@ async def create_history(
         notes=data.notes,
         client_session_id=normalized_client_session_id,
         timing_source=data.timing_source,
-        is_valid_for_ranking=is_valid_for_ranking,
+        is_valid_for_ranking=incoming_is_valid,
         splits_json=splits_json,
         personal_sync_pct=data.personal_sync_pct,
         personal_avg_offset_ms=data.personal_avg_offset_ms,

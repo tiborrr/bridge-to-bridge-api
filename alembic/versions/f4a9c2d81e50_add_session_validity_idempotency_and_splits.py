@@ -57,6 +57,23 @@ def upgrade() -> None:
             unique=False,
         )
 
+    race_sessions = sa.table(
+        "race_sessions",
+        sa.column("total_time_seconds", sa.Float()),
+        sa.column("timing_source", sa.String(length=20)),
+        sa.column("is_valid_for_ranking", sa.Boolean()),
+    )
+    op.execute(
+        race_sessions.update()
+        .where(race_sessions.c.total_time_seconds < 30.0)
+        .values(timing_source="partial", is_valid_for_ranking=sa.false())
+    )
+    op.execute(
+        race_sessions.update()
+        .where(race_sessions.c.total_time_seconds >= 30.0)
+        .values(timing_source="legacy", is_valid_for_ranking=sa.true())
+    )
+
 
 def downgrade() -> None:
     """Downgrade schema."""
