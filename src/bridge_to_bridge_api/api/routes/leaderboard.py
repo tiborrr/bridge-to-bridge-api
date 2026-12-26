@@ -61,8 +61,10 @@ async def get_leaderboard(
         .label("rn")
     )
 
-    ranked_subq = select(RaceSession.id.label("session_id"), rn).join(
-        Team, RaceSession.team_id == Team.id
+    ranked_subq = (
+        select(RaceSession.id.label("session_id"), rn)
+        .join(Team, RaceSession.team_id == Team.id)
+        .where(RaceSession.is_valid_for_ranking.is_(True))
     )
     if trajectory_id:
         ranked_subq = ranked_subq.where(
@@ -103,7 +105,11 @@ async def get_leaderboard(
                 time_str=format_time(session.total_time_seconds),
                 total_time_seconds=session.total_time_seconds,
                 average_speed_kmh=session.average_speed_kmh,
-                average_stroke_rate=round(session.average_stroke_rate),
+                average_stroke_rate=(
+                    round(session.average_stroke_rate)
+                    if session.average_stroke_rate is not None
+                    else None
+                ),
                 date=session.end_time,
                 delta_seconds=round(session.total_time_seconds - fastest_time, 2),
                 is_my_team=team.id in my_team_ids,

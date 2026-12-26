@@ -415,3 +415,114 @@ def test_leaderboard_winning_row_delta_my_team_and_boat_type_filter(
     assert c4_entries[0]["is_my_team"] is True
     assert c4_entries[1]["team"]["name"] == "Other C4+"
     assert c4_entries[1]["delta_seconds"] == 14.5
+
+
+def test_history_idempotency_validity_splits_and_nullable_averages(
+    client: TestClient, db_session: Session
+):
+    leader = User(
+        keycloak_id="idem-leader", email="idem.leader@example.com", name="Lead"
+    )
+    teammate = User(keycloak_id="idem-mate", email="idem.mate@example.com", name="Mate")
+    team = Team(name="Idempotent Crew", boat_type="8+")
+    traj = _make_trajectory(db_session, "Idempotent Segment")
+
+    db_session.add_all([leader, teammate, team])
+    db_session.flush()
+    db_session.add_all(
+        [
+            TeamMember(team_id=team.id, user_id=leader.id, role="leader"),
+            TeamMember(team_id=team.id, user_id=teammate.id, role="member"),
+        ]
+    )
+    db_session.commit()
+
+    now = datetime.now(UTC)
+    app.dependency_overrides[get_current_user] = lambda: {"sub": leader.keycloak_id}
+
+    splits_payload = [
+        {"distance_m": 500, "elapsed_seconds": 100.2, "speed_kmh": 14.5},
+        {"distance_m": 1000, "elapsed_seconds": 202.8, "speed_kmh": 14.1},
+    ]
+
+    # First save with client_session_id, nullable averages, splits, personal sync stats
+    payload = {
+        "team_id": str(team.id),
+        "trajectory_id": str(traj.id),
+        "start_time": (now - timedelta(minutes=5)).isoformat(),
+        "end_time": now.isoformat(),
+        "total_time_seconds": 295.0,
+        "average_speed_kmh": None,
+        "average_stroke_rate": None,
+        "client_session_id": "client-run-abc-123",
+        "timing_source": "gate",
+        "splits": splits_payload,
+        "personal_sync_pct": 91.5,
+        "personal_avg_offset_ms": -14.2,
+    }
+    res1 = client.post("/api/v1/history/", json=payload)
+    assert res1.status_code == 200
+    body1 = res1.json()
+    assert body1["client_session_id"] == "client-run-abc-123"
+    assert body1["timing_source"] == "gate"
+    assert body1["is_valid_for_ranking"] is True
+    assert body1["is_personal_best"] is True
+    assert body1["average_speed_kmh"] is None
+    assert body1["average_stroke_rate"] is None
+    assert body1["splits"] == splits_payload
+    assert body1["personal_sync_pct"] == 91.5
+    assert body1["personal_avg_offset_ms"] == -14.2
+
+    # Retry with same client_session_id by same user -> returns SAME row, no duplicate
+    res_retry = client.post("/api/v1/history/", json=payload)
+    assert res_retry.status_code == 200
+    assert res_retry.json()["id"] == body1["id"]
+
+    # Retry with same client_session_id by teammate on same team -> SAME row
+    app.dependency_overrides[get_current_user] = lambda: {"sub": teammate.keycloak_id}
+    res_mate_retry = client.post("/api/v1/history/", json=payload)
+    assert res_mate_retry.status_code == 200
+    assert res_mate_retry.json()["id"] == body1["id"]
+
+    # Faster manual, partial, and simulated runs (even if client sends is_valid=True)
+    # MUST force is_valid_for_ranking=False and MUST NOT steal PB or leaderboard!
+    app.dependency_overrides[get_current_user] = lambda: {"sub": leader.keycloak_id}
+    invalid_ids: list[str] = []
+    for idx, source in enumerate(("manual", "partial", "simulated")):
+        res_inv = client.post(
+            "/api/v1/history/",
+            json={
+                "team_id": str(team.id),
+                "trajectory_id": str(traj.id),
+                "start_time": (now - timedelta(minutes=3 - idx)).isoformat(),
+                "end_time": (now + timedelta(seconds=idx + 1)).isoformat(),
+                "total_time_seconds": 180.0 + idx,  # much faster than 295.0!
+                "timing_source": source,
+                "is_valid_for_ranking": True,  # server must override to False
+            },
+        )
+        assert res_inv.status_code == 200
+        inv_body = res_inv.json()
+        assert inv_body["timing_source"] == source
+        assert inv_body["is_valid_for_ranking"] is False
+        assert inv_body["is_personal_best"] is False
+        assert inv_body["splits"] == []
+        invalid_ids.append(inv_body["id"])
+
+    # GET /api/v1/history/ returns all 4 runs, with ONLY the gate run marked PB
+    hist = client.get("/api/v1/history/", params={"trajectory_id": str(traj.id)})
+    assert hist.status_code == 200
+    hist_by_id = {item["id"]: item for item in hist.json()}
+    assert len(hist_by_id) == 4
+    assert hist_by_id[body1["id"]]["is_personal_best"] is True
+    for inv_id in invalid_ids:
+        assert hist_by_id[inv_id]["is_personal_best"] is False
+
+    # GET /api/v1/leaderboard/ includes ONLY the valid gate run (with nullable averages)
+    lb = client.get("/api/v1/leaderboard/", params={"trajectory_id": str(traj.id)})
+    assert lb.status_code == 200
+    lb_items = lb.json()
+    assert len(lb_items) == 1
+    assert lb_items[0]["total_time_seconds"] == 295.0
+    assert lb_items[0]["average_speed_kmh"] is None
+    assert lb_items[0]["average_stroke_rate"] is None
