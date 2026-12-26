@@ -1,12 +1,15 @@
 import logging
 
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, WebSocket, WebSocketException, status
 from fastapi.security import OAuth2PasswordBearer
 from keycloak import KeycloakAdmin, KeycloakOpenID
 
 from bridge_to_bridge_api.core.config import get_settings
 
 logger = logging.getLogger(__name__)
+
+WS_CLOSE_UNAUTHORIZED = 4401
+WS_CLOSE_FORBIDDEN = 4403
 
 
 def get_keycloak_admin() -> KeycloakAdmin:
@@ -70,3 +73,50 @@ async def get_current_user(
             detail=f"Could not validate credentials: {e}",
             headers={"WWW-Authenticate": "Bearer"},
         ) from e
+
+
+def extract_websocket_token(websocket: WebSocket) -> str | None:
+    query_token = websocket.query_params.get("token")
+    if query_token and query_token.strip():
+        return query_token.strip()
+
+    auth_header = websocket.headers.get("authorization")
+    if auth_header:
+        scheme, _, credentials = auth_header.strip().partition(" ")
+        if scheme.lower() == "bearer" and credentials.strip():
+            return credentials.strip()
+
+    return None
+
+
+async def get_current_user_ws(
+    websocket: WebSocket,
+    keycloak_openid: KeycloakOpenID = Depends(get_keycloak_openid),
+) -> dict[str, object]:
+    token = extract_websocket_token(websocket)
+    if not token:
+        raise WebSocketException(
+            code=WS_CLOSE_UNAUTHORIZED,
+            reason="Missing authentication token",
+        )
+
+    try:
+        payload = keycloak_openid.decode_token(token)
+    except Exception as e:
+        logger.warning("WebSocket token validation failed: %s", e)
+        raise WebSocketException(
+            code=WS_CLOSE_UNAUTHORIZED,
+            reason="Invalid or expired authentication token",
+        ) from e
+
+    if (
+        not isinstance(payload, dict)
+        or not isinstance(payload.get("sub"), str)
+        or not payload["sub"]
+    ):
+        raise WebSocketException(
+            code=WS_CLOSE_UNAUTHORIZED,
+            reason="Invalid authentication token payload",
+        )
+
+    return {str(key): value for key, value in payload.items()}
