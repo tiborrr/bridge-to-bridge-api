@@ -11,7 +11,11 @@ from bridge_to_bridge_api.models.race_session import RaceSession
 from bridge_to_bridge_api.models.team import Team, TeamMember
 from bridge_to_bridge_api.models.trajectory import Trajectory
 from bridge_to_bridge_api.models.user import User
-from bridge_to_bridge_api.schemas.rowing import HistorySession, RaceSessionCreate
+from bridge_to_bridge_api.schemas.rowing import (
+    HistorySession,
+    RaceSessionCreate,
+    RaceSessionUpdate,
+)
 
 router = APIRouter()
 
@@ -217,6 +221,75 @@ async def create_history(
 
     return _to_history_session(
         new_session,
+        trajectory,
+        team,
+        is_personal_best=is_pb,
+    )
+
+
+@router.patch("/{session_id}", response_model=HistorySession)
+async def update_history(
+    session_id: uuid.UUID,
+    data: RaceSessionUpdate,
+    user: dict[str, object] = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    keycloak_id = user["sub"]
+    db_user = db.scalar(select(User).where(User.keycloak_id == keycloak_id))
+    if not db_user:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="User not found"
+        )
+
+    session = db.get(RaceSession, session_id)
+    if not session:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Race session not found"
+        )
+
+    is_creator = session.user_id == db_user.id
+    if not is_creator:
+        leader_membership = db.scalar(
+            select(TeamMember).where(
+                TeamMember.team_id == session.team_id,
+                TeamMember.user_id == db_user.id,
+                TeamMember.role == "leader",
+            )
+        )
+        if not leader_membership:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Not authorized to update this session",
+            )
+
+    if "wind_conditions" in data.model_fields_set:
+        session.wind_conditions = data.wind_conditions
+    if "weather_conditions" in data.model_fields_set:
+        session.weather_conditions = data.weather_conditions
+    if "notes" in data.model_fields_set:
+        session.notes = data.notes
+
+    db.commit()
+    db.refresh(session)
+
+    trajectory = db.get(Trajectory, session.trajectory_id)
+    team = db.get(Team, session.team_id)
+    if not trajectory or not team:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Associated team or trajectory not found",
+        )
+
+    best_time = db.scalar(
+        select(func.min(RaceSession.total_time_seconds)).where(
+            RaceSession.team_id == session.team_id,
+            RaceSession.trajectory_id == session.trajectory_id,
+        )
+    )
+    is_pb = best_time is not None and session.total_time_seconds <= float(best_time)
+
+    return _to_history_session(
+        session,
         trajectory,
         team,
         is_personal_best=is_pb,

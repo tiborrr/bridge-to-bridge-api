@@ -65,3 +65,9 @@ class RaceSessionCreate(BaseModel):
     wind_conditions: str | None = None
     weather_conditions: str | None = None
     notes: str | None = None
+
+
+class RaceSessionUpdate(BaseModel):
+    wind_conditions: str | None = None
+    weather_conditions: str | None = None
+    notes: str | None = None

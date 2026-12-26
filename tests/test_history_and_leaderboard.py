@@ -206,6 +206,100 @@ def test_history_create_visibility_scopes_pb_and_delete(
     )
 
 
+def test_history_patch_creator_leader_403_and_404(
+    client: TestClient, db_session: Session
+):
+    leader = User(
+        keycloak_id="patch-leader", email="patch.leader@example.com", name="Lead"
+    )
+    steer = User(
+        keycloak_id="patch-steer", email="patch.steer@example.com", name="Steer"
+    )
+    member = User(
+        keycloak_id="patch-member", email="patch.member@example.com", name="Member"
+    )
+    team = Team(name="Patch Crew", boat_type="C4+")
+    traj = _make_trajectory(db_session, "Patch Segment")
+
+    db_session.add_all([leader, steer, member, team])
+    db_session.flush()
+    db_session.add_all(
+        [
+            TeamMember(team_id=team.id, user_id=leader.id, role="leader"),
+            TeamMember(team_id=team.id, user_id=steer.id, role="steer"),
+            TeamMember(team_id=team.id, user_id=member.id, role="member"),
+        ]
+    )
+    db_session.commit()
+
+    now = datetime.now(UTC)
+
+    # Steer records an auto-saved session with no wind/weather/notes yet
+    app.dependency_overrides[get_current_user] = lambda: {"sub": steer.keycloak_id}
+    created = client.post(
+        "/api/v1/history/",
+        json={
+            "team_id": str(team.id),
+            "trajectory_id": str(traj.id),
+            "start_time": (now - timedelta(minutes=6)).isoformat(),
+            "end_time": now.isoformat(),
+            "total_time_seconds": 290.0,
+            "average_speed_kmh": 13.4,
+            "average_stroke_rate": 29.0,
+            "sync_score": 91,
+        },
+    )
+    assert created.status_code == 200
+    session_id = created.json()["id"]
+
+    # Creator (steer) adds wind, weather, and notes -> 200 enriched HistorySession
+    patch_creator = client.patch(
+        f"/api/v1/history/{session_id}",
+        json={
+            "wind_conditions": "ZW 3 Bft",
+            "weather_conditions": "Zonnig",
+            "notes": "Clean start, strong finish",
+        },
+    )
+    assert patch_creator.status_code == 200
+    body = patch_creator.json()
+    assert body["id"] == session_id
+    assert body["team_name"] == "Patch Crew"
+    assert body["boat_type"] == "C4+"
+    assert body["sync_score"] == 91
+    assert body["wind_conditions"] == "ZW 3 Bft"
+    assert body["weather_conditions"] == "Zonnig"
+    assert body["notes"] == "Clean start, strong finish"
+    assert body["is_personal_best"] is True
+
+    # Non-creator regular member gets 403
+    app.dependency_overrides[get_current_user] = lambda: {"sub": member.keycloak_id}
+    patch_403 = client.patch(
+        f"/api/v1/history/{session_id}",
+        json={"notes": "Unauthorized edit"},
+    )
+    assert patch_403.status_code == 403
+
+    # Team leader can update notes only while preserving wind/weather
+    app.dependency_overrides[get_current_user] = lambda: {"sub": leader.keycloak_id}
+    patch_leader = client.patch(
+        f"/api/v1/history/{session_id}",
+        json={"notes": "Leader review: great catch timing"},
+    )
+    assert patch_leader.status_code == 200
+    leader_body = patch_leader.json()
+    assert leader_body["wind_conditions"] == "ZW 3 Bft"
+    assert leader_body["weather_conditions"] == "Zonnig"
+    assert leader_body["notes"] == "Leader review: great catch timing"
+
+    # Non-existent session -> 404
+    patch_404 = client.patch(
+        f"/api/v1/history/{uuid.uuid4()}",
+        json={"notes": "Missing"},
+    )
+    assert patch_404.status_code == 404
+
+
 def test_leaderboard_winning_row_delta_my_team_and_boat_type_filter(
     client: TestClient, db_session: Session
 ):
